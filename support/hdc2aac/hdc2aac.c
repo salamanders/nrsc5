@@ -1,6 +1,6 @@
 /*
  * hdc2aac.c - losslessly remux iBiquity HDC audio frames into a standard
- *             AAC-LC ADTS stream that ordinary players (VLC, ffmpeg, ...)
+ *             AAC / HE-AAC ADTS stream that ordinary players (VLC, ffmpeg, ...)
  *             can decode.
  *
  * HDC (the codec used inside HD Radio) is a syntactic derivative of AAC-LC.
@@ -11,14 +11,17 @@
  *
  *   - No decode/re-encode happens anywhere: every coefficient bit of the
  *     core layer is copied verbatim.
- *   - The SBR extension (high-band reconstruction) present in some HDC
- *     frames is dropped in this version; the output is therefore band-
- *     limited to the ~10 kHz AAC core.  (SBR re-mapping is future work.)
+ *   - The SBR extension (high-band reconstruction) is preserved inside a
+ *     standard AAC ID_FIL / EXT_SBR_DATA payload for both stereo-core (CPE)
+ *     and mono-core (SCE, stripping the 1 extra HDC reserved bit) frames,
+ *     yielding full 44.1 kHz HE-AAC output.  (DRM Parametric Stereo
+ *     extensions inside mono SBR are not translated to MPEG-4 PS.)
  *
  * Input:  the "--dump-hdc" stream produced by nrsc5: a series of HDC
  *         packets, each prefixed with a 7-byte ADTS header (which lies
  *         about the payload being plain AAC - that is what we fix).
- * Output: an .aac ADTS file, AAC-LC, 22050 Hz, mono or stereo.
+ * Output: an .aac ADTS file, HE-AAC (44100 Hz implicit SBR) or AAC-LC
+ *         (22050 Hz), mono or stereo.
  *
  * Build:  cc -O2 -o hdc2aac hdc2aac.c
  *
@@ -45,6 +48,9 @@
 #define ID_CPE           1
 #define ID_FIL           6
 #define ID_END           7
+
+#define EXT_SBR_DATA     0xD
+#define MAX_FIL_BYTES    269
 
 #define ONLY_LONG_SEQUENCE   0
 #define LONG_START_SEQUENCE  1
@@ -88,7 +94,7 @@ static const uint16_t swb_offset_short[NUM_SWB_SHORT + 1] = {
 
 static int verbose = 0;
 static unsigned long stat_frames_ok = 0, stat_frames_bad = 0,
-                     stat_sbr_dropped = 0;
+                     stat_sbr_preserved = 0, stat_sbr_dropped = 0;
 
 static void warn(const char *fmt, ...)
 {
@@ -535,6 +541,7 @@ typedef struct {
     channel_span_t ch[2];
 
     int has_fil;                /* SBR extension present */
+    size_t sbr_from, sbr_nbits; /* SBR payload span in source bits */
 } parsed_frame_t;
 
 static int parse_channel(bitreader_t *br, ics_t *ics, channel_span_t *ch)
@@ -639,11 +646,13 @@ static int parse_hdc_frame(const uint8_t *buf, size_t nbytes,
     }
 
     /* optional FIL element carrying the SBR extension */
-    if (!br_overrun(&br) && br_peek(&br, LEN_SE_ID) == ID_FIL) {
+    if (br.pos + LEN_SE_ID + 1 <= br.nbytes * 8 &&
+        br_peek(&br, LEN_SE_ID) == ID_FIL) {
         br_bits(&br, LEN_SE_ID);
         if (br_bit(&br)) {                      /* SBR data follows */
             p->has_fil = 1;
-            stat_sbr_dropped++;
+            p->sbr_from = br.pos;
+            p->sbr_nbits = br.nbytes * 8 - br.pos;
         }
     }
 
@@ -702,10 +711,109 @@ static void emit_channel_body(bitwriter_t *bw, const bitreader_t *src,
     wb_copy(bw, src, ch->spec_from, ch->spec_to - ch->spec_from);
 }
 
+/* Locate the single HDC-only reserved bit inside sbr_single_channel_element
+ * (libfaad/sbr_syntax.c:399, immediately after bs_data_extra [+ 4 reserved
+ * bits]).  Returns 0 and sets *skip_pos on success, or -1 if truncated. */
+static int find_mono_sbr_skip_bit(const bitreader_t *src,
+                                  size_t sbr_from, size_t sbr_nbits,
+                                  size_t *skip_pos)
+{
+    bitreader_t br = *src;
+    size_t sbr_end = sbr_from + sbr_nbits;
+
+    br.pos = sbr_from;
+
+    if (br.pos + 1 > sbr_end)
+        return -1;
+    if (br_bit(&br)) {
+        /* sbr_header(): amp_res(1)+start(4)+stop(4)+xover(3)+res(2)+e1(1)+e2(1) */
+        int extra1, extra2;
+        if (br.pos + 16 > sbr_end)
+            return -1;
+        br_bits(&br, 14);
+        extra1 = br_bit(&br);
+        extra2 = br_bit(&br);
+        if (extra1) {
+            if (br.pos + 5 > sbr_end)
+                return -1;
+            br_bits(&br, 5);
+        }
+        if (extra2) {
+            if (br.pos + 6 > sbr_end)
+                return -1;
+            br_bits(&br, 6);
+        }
+    }
+
+    /* sbr_single_channel_element(): bs_data_extra(1) [+ bs_reserved_bits_data(4)] */
+    if (br.pos + 1 > sbr_end)
+        return -1;
+    if (br_bit(&br)) {
+        if (br.pos + 4 > sbr_end)
+            return -1;
+        br_bits(&br, 4);
+    }
+
+    if (br.pos + 1 > sbr_end)
+        return -1;
+
+    *skip_pos = br.pos;
+    return 0;
+}
+
+/* Emit a standard MPEG-4 AAC fill_element carrying EXT_SBR_DATA (0xD). */
+static int emit_sbr_fil(bitwriter_t *bw, const bitreader_t *src,
+                        size_t sbr_from, size_t sbr_nbits, int stereo)
+{
+    size_t skip_pos = 0;
+    size_t out_sbr_bits, ext_bits, cnt, pad;
+
+    if (sbr_nbits == 0)
+        return 0;
+
+    if (stereo) {
+        out_sbr_bits = sbr_nbits;
+    } else {
+        if (find_mono_sbr_skip_bit(src, sbr_from, sbr_nbits, &skip_pos) < 0)
+            return 0;
+        out_sbr_bits = sbr_nbits - 1;
+        if (out_sbr_bits == 0)
+            return 0;
+    }
+
+    ext_bits = 4 + out_sbr_bits;
+    cnt = (ext_bits + 7) / 8;
+    if (cnt == 0 || cnt > MAX_FIL_BYTES)
+        return 0;
+
+    pad = cnt * 8 - ext_bits;
+
+    wb_bits(bw, ID_FIL, LEN_SE_ID);
+    if (cnt < 15) {
+        wb_bits(bw, (uint32_t)cnt, 4);
+    } else {
+        wb_bits(bw, 15, 4);
+        wb_bits(bw, (uint32_t)(cnt - 14), 8);
+    }
+    wb_bits(bw, EXT_SBR_DATA, 4);
+    if (stereo) {
+        wb_copy(bw, src, sbr_from, sbr_nbits);
+    } else {
+        size_t head_bits = skip_pos - sbr_from;
+        size_t tail_bits = (sbr_from + sbr_nbits) - (skip_pos + 1);
+        wb_copy(bw, src, sbr_from, head_bits);
+        wb_copy(bw, src, skip_pos + 1, tail_bits);
+    }
+    if (pad > 0)
+        wb_bits(bw, 0, (int)pad);
+    return 1;
+}
+
 /* Build one raw AAC data block; returns payload size in bytes. */
 static size_t emit_raw_block(bitwriter_t *bw, const bitreader_t *src,
-                             const parsed_frame_t *p)
+                             const parsed_frame_t *p, int *sbr_emitted)
 {
+    int emitted = 0;
     wb_reset(bw);
 
     if (p->stereo) {
@@ -723,6 +831,12 @@ static size_t emit_raw_block(bitwriter_t *bw, const bitreader_t *src,
         wb_bits(bw, 0, LEN_TAG);
         emit_channel_body(bw, src, p, 0, 1);
     }
+
+    if (p->has_fil)
+        emitted = emit_sbr_fil(bw, src, p->sbr_from, p->sbr_nbits, p->stereo);
+
+    if (sbr_emitted)
+        *sbr_emitted = emitted;
 
     wb_bits(bw, ID_END, LEN_SE_ID);
     wb_align(bw);
@@ -791,9 +905,8 @@ static void usage(const char *prog)
             "Usage: %s [-v] <input.hdc> <output.aac>\n"
             "\n"
             "  Transcodes an nrsc5 \"--dump-hdc\" stream into a standard\n"
-            "  AAC-LC ADTS file without any decode/re-encode of the audio\n"
-            "  payload.  The SBR extension (high band) is dropped in this\n"
-            "  version.\n", prog);
+            "  HE-AAC / AAC-LC ADTS file without any decode/re-encode of the\n"
+            "  audio payload.  Stereo and mono SBR extensions are preserved.\n", prog);
 }
 
 int main(int argc, char **argv)
@@ -860,6 +973,7 @@ int main(int argc, char **argv)
         total_frames++;
 
         if (parse_hdc_frame(payload, payload_len, &pf) == 0) {
+            int sbr_emitted = 0;
             src.buf = payload;
             src.nbytes = payload_len;
             src.pos = 0;
@@ -869,14 +983,18 @@ int main(int argc, char **argv)
                      pf.stereo ? "mono -> stereo" : "stereo -> mono");
             last_stereo = pf.stereo;
 
-            out_len = emit_raw_block(&bw, &src, &pf);
+            out_len = emit_raw_block(&bw, &src, &pf, &sbr_emitted);
+            if (pf.has_fil) {
+                if (sbr_emitted) stat_sbr_preserved++;
+                else stat_sbr_dropped++;
+            }
             write_adts(out, (unsigned)(out_len + 7), pf.stereo);
             fwrite(bw.buf, 1, out_len, out);
             stat_frames_ok++;
             info("frame %lu: %s, win_seq=%d, max_sfb=%d%s",
                  stat_frames_ok, pf.stereo ? "stereo" : "mono",
                  pf.ics.window_sequence, pf.ics.max_sfb,
-                 pf.has_fil ? " [SBR dropped]" : "");
+                 !pf.has_fil ? "" : (sbr_emitted ? " [SBR preserved]" : " [SBR dropped]"));
         } else {
             /* corrupt packet (e.g. CRC failure over the air): skip it */
             warn("frame %lu at offset %lu failed to parse, skipped",
@@ -892,8 +1010,9 @@ int main(int argc, char **argv)
 
     fprintf(stderr,
             "hdc2aac: %lu frames converted, %lu corrupt/skipped, "
-            "%lu SBR extensions dropped\n",
-            stat_frames_ok, stat_frames_bad, stat_sbr_dropped);
+            "%lu SBR preserved, %lu SBR dropped\n",
+            stat_frames_ok, stat_frames_bad,
+            stat_sbr_preserved, stat_sbr_dropped);
 
     return stat_frames_ok ? 0 : 1;
 }

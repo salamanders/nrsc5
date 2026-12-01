@@ -391,6 +391,20 @@ def parse_aac_element(r, codec):
     else:
         raise AssertionError("unexpected element id %d" % eid)
 
+    fil_sbr_bits = None
+    if r.peek(3) == ID_FIL:
+        r.bits(3)
+        cnt = r.bits(4)
+        if cnt == 15:
+            cnt += r.bits(8) - 1
+        assert cnt > 0, "empty FIL element"
+        ext_type = r.bits(4)
+        assert ext_type == 0xD, "expected EXT_SBR_DATA (0xD), got %d" % ext_type
+        fil_sbr_bits = [r.bit() for _ in range(cnt * 8 - 4)]
+
+    frame["fil"] = fil_sbr_bits is not None
+    frame["sbr_bits"] = fil_sbr_bits
+
     end = r.peek(3)
     assert end == ID_END, "expected END element, got %d" % end
     return frame
@@ -441,17 +455,17 @@ def parse_hdc_frame(data, codec):
                     "ncoef": ncoef})
 
     has_fil = False
-    try:
-        if r.peek(3) == ID_FIL:
-            r.bits(3)
-            amp = r.bit()
-            if amp:
-                has_fil = True              # rest is SBR: ignored by tool
-    except EOFError:
-        pass
+    sbr_bits = None
+    if r.pos + 4 <= len(r.data) * 8 and r.peek(3) == ID_FIL:
+        r.bits(3)
+        amp = r.bit()
+        if amp:
+            has_fil = True
+            sbr_bits = bits_between(r.data, r.pos, len(r.data) * 8)
 
     return {"stereo": stereo, **ics, "ms_present": ms_present,
-            "ms_hex": ms_hex, "tns": tns_list, "ch": chs, "fil": has_fil}
+            "ms_hex": ms_hex, "tns": tns_list, "ch": chs, "fil": has_fil,
+            "sbr_bits": sbr_bits}
 
 # ------------------------------------------------------------------ #
 # generator                                                          #
@@ -557,16 +571,44 @@ def gen_frame(codec, rng):
         chs_meta.append({"gg": gg, "sections": sections})
 
     has_fil = rng.random() < 0.5
+    mono_sbr_skip = None
     if has_fil:
         w.w(ID_FIL, 3)
-        w.wb(1)                                 # SBR follows (dropped by tool)
-        w.w(rng.getrandbits(32), 32)
+        w.wb(1)                                 # SBR follows
+        sbr_n = rng.choice((48, 80, 160, 240))  # exercises both cnt < 15 and cnt >= 15
+        if stereo:
+            for _ in range(sbr_n):
+                w.wb(rng.getrandbits(1))
+        else:
+            sbr_start = len(w.bits)
+            hdr_flag = rng.getrandbits(1)
+            w.wb(hdr_flag)
+            if hdr_flag:
+                w.w(rng.getrandbits(14), 14)    # amp_res..reserved
+                e1 = rng.getrandbits(1)
+                e2 = rng.getrandbits(1)
+                w.wb(e1)
+                w.wb(e2)
+                if e1:
+                    w.w(rng.getrandbits(5), 5)
+                if e2:
+                    w.w(rng.getrandbits(6), 6)
+            data_extra = rng.getrandbits(1)
+            w.wb(data_extra)
+            if data_extra:
+                w.w(rng.getrandbits(4), 4)
+            mono_sbr_skip = len(w.bits) - sbr_start
+            w.wb(rng.getrandbits(1))            # HDC-only reserved bit to strip
+            tail_n = max(16, sbr_n - (len(w.bits) - sbr_start))
+            for _ in range(tail_n):
+                w.wb(rng.getrandbits(1))
 
     w.align()
     payload = w.to_bytes()
     return payload, {"stereo": stereo, "winseq": 0, "max_sfb": max_sfb,
                      "ms_present": ms_present if stereo else 0,
-                     "tns": tns_meta, "ch": chs_meta, "fil": has_fil}
+                     "tns": tns_meta, "ch": chs_meta, "fil": has_fil,
+                     "mono_sbr_skip": mono_sbr_skip}
 
 
 def iter_adts(data):
@@ -668,6 +710,23 @@ def cmd_verify(outdir, aac_path):
             diff_field(pre + ".out.ms_hex", I["ms_hex"], O["ms_hex"],
                        errors)
 
+        if I["fil"]:
+            diff_field(pre + ".out.fil", True, O["fil"], errors)
+            if O["fil"]:
+                if I["stereo"]:
+                    want_sbr = I["sbr_bits"]
+                else:
+                    sk = e["mono_sbr_skip"]
+                    want_sbr = I["sbr_bits"][:sk] + I["sbr_bits"][sk + 1:]
+                got_sbr = O["sbr_bits"]
+                diff_field(pre + ".sbr VERBATIM", want_sbr,
+                           got_sbr[:len(want_sbr)], errors)
+                pad = got_sbr[len(want_sbr):]
+                if len(pad) >= 8 or any(pad):
+                    errors.append("%s.sbr pad invalid: %r" % (pre, pad))
+        else:
+            diff_field(pre + ".out.fil", False, O["fil"], errors)
+
         for c in range(len(I["ch"])):
             p = "%s.ch%d" % (pre, c)
             ic, oc = I["ch"][c], O["ch"][c]
@@ -689,8 +748,8 @@ def cmd_verify(outdir, aac_path):
         for err in errors[:40]:
             print("  " + err)
         sys.exit(1)
-    print("VERIFY OK: %d frames; section+scalefactor and spectral spans "
-          "bit-identical between HDC input and AAC output." % len(exp))
+    print("VERIFY OK: %d frames; section+scalefactor, spectral, and stereo/mono SBR "
+          "spans bit-identical between HDC input and AAC output." % len(exp))
 
 
 def main(argv):

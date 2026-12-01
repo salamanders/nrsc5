@@ -1,5 +1,5 @@
 /*
- * hdc2aac_remux.c - In-memory lossless remuxer from HDC frames to AAC-LC ADTS
+ * hdc2aac_remux.c - In-memory lossless remuxer from HDC frames to AAC/HE-AAC ADTS
  */
 
 #include <stdio.h>
@@ -17,6 +17,9 @@
 #define ID_CPE           1
 #define ID_FIL           6
 #define ID_END           7
+
+#define EXT_SBR_DATA     0xD
+#define MAX_FIL_BYTES    269
 
 #define ONLY_LONG_SEQUENCE   0
 #define LONG_START_SEQUENCE  1
@@ -439,6 +442,7 @@ typedef struct {
     } tns[2];
     channel_span_t ch[2];
     int has_fil;
+    size_t sbr_from, sbr_nbits;
 } parsed_frame_t;
 
 static int parse_channel(bitreader_t *br, ics_t *ics, channel_span_t *ch)
@@ -519,10 +523,13 @@ static int parse_hdc_frame(const uint8_t *buf, size_t nbytes,
         }
     }
 
-    if (!br_overrun(&br) && br_peek(&br, LEN_SE_ID) == ID_FIL) {
+    if (br.pos + LEN_SE_ID + 1 <= br.nbytes * 8 &&
+        br_peek(&br, LEN_SE_ID) == ID_FIL) {
         br_bits(&br, LEN_SE_ID);
         if (br_bit(&br)) {
             p->has_fil = 1;
+            p->sbr_from = br.pos;
+            p->sbr_nbits = br.nbytes * 8 - br.pos;
         }
     }
 
@@ -569,6 +576,106 @@ static void emit_channel_body(bitwriter_t *bw, const bitreader_t *src,
     wb_copy(bw, src, ch->spec_from, ch->spec_to - ch->spec_from);
 }
 
+/* Locate the single HDC-only reserved bit inside sbr_single_channel_element
+ * (libfaad/sbr_syntax.c:399, immediately after bs_data_extra [+ 4 reserved
+ * bits]).  Returns 0 and sets *skip_pos on success, or -1 if truncated. */
+static int find_mono_sbr_skip_bit(const bitreader_t *src,
+                                  size_t sbr_from, size_t sbr_nbits,
+                                  size_t *skip_pos)
+{
+    bitreader_t br = *src;
+    size_t sbr_end = sbr_from + sbr_nbits;
+
+    br.pos = sbr_from;
+
+    if (br.pos + 1 > sbr_end)
+        return -1;
+    if (br_bit(&br)) {
+        /* sbr_header(): amp_res(1)+start(4)+stop(4)+xover(3)+res(2)+e1(1)+e2(1) */
+        int extra1, extra2;
+        if (br.pos + 16 > sbr_end)
+            return -1;
+        br_bits(&br, 14);
+        extra1 = br_bit(&br);
+        extra2 = br_bit(&br);
+        if (extra1) {
+            if (br.pos + 5 > sbr_end)
+                return -1;
+            br_bits(&br, 5);
+        }
+        if (extra2) {
+            if (br.pos + 6 > sbr_end)
+                return -1;
+            br_bits(&br, 6);
+        }
+    }
+
+    /* sbr_single_channel_element(): bs_data_extra(1) [+ bs_reserved_bits_data(4)] */
+    if (br.pos + 1 > sbr_end)
+        return -1;
+    if (br_bit(&br)) {
+        if (br.pos + 4 > sbr_end)
+            return -1;
+        br_bits(&br, 4);
+    }
+
+    if (br.pos + 1 > sbr_end)
+        return -1;
+
+    *skip_pos = br.pos;
+    return 0;
+}
+
+/* Emit a standard MPEG-4 AAC fill_element carrying EXT_SBR_DATA (0xD).
+ * For stereo-core (CPE) frames, sbr_data() is bit-for-bit identical to
+ * standard HE-AAC SBR.  For mono-core (SCE) frames, the single HDC-only
+ * reserved bit in sbr_single_channel_element() is stripped. */
+static void emit_sbr_fil(bitwriter_t *bw, const bitreader_t *src,
+                         size_t sbr_from, size_t sbr_nbits, int stereo)
+{
+    size_t skip_pos = 0;
+    size_t out_sbr_bits, ext_bits, cnt, pad;
+
+    if (sbr_nbits == 0)
+        return;
+
+    if (stereo) {
+        out_sbr_bits = sbr_nbits;
+    } else {
+        if (find_mono_sbr_skip_bit(src, sbr_from, sbr_nbits, &skip_pos) < 0)
+            return;
+        out_sbr_bits = sbr_nbits - 1;
+        if (out_sbr_bits == 0)
+            return;
+    }
+
+    ext_bits = 4 + out_sbr_bits;
+    cnt = (ext_bits + 7) / 8;
+    if (cnt == 0 || cnt > MAX_FIL_BYTES)
+        return;
+
+    pad = cnt * 8 - ext_bits;
+
+    wb_bits(bw, ID_FIL, LEN_SE_ID);
+    if (cnt < 15) {
+        wb_bits(bw, (uint32_t)cnt, 4);
+    } else {
+        wb_bits(bw, 15, 4);
+        wb_bits(bw, (uint32_t)(cnt - 14), 8);
+    }
+    wb_bits(bw, EXT_SBR_DATA, 4);
+    if (stereo) {
+        wb_copy(bw, src, sbr_from, sbr_nbits);
+    } else {
+        size_t head_bits = skip_pos - sbr_from;
+        size_t tail_bits = (sbr_from + sbr_nbits) - (skip_pos + 1);
+        wb_copy(bw, src, sbr_from, head_bits);
+        wb_copy(bw, src, skip_pos + 1, tail_bits);
+    }
+    if (pad > 0)
+        wb_bits(bw, 0, (int)pad);
+}
+
 static size_t emit_raw_block(bitwriter_t *bw, const bitreader_t *src,
                              const parsed_frame_t *p)
 {
@@ -589,6 +696,9 @@ static size_t emit_raw_block(bitwriter_t *bw, const bitreader_t *src,
         wb_bits(bw, 0, LEN_TAG);
         emit_channel_body(bw, src, p, 0, 1);
     }
+
+    if (p->has_fil)
+        emit_sbr_fil(bw, src, p->sbr_from, p->sbr_nbits, p->stereo);
 
     wb_bits(bw, ID_END, LEN_SE_ID);
     wb_align(bw);
