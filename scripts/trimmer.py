@@ -29,6 +29,7 @@ SAMPLE_RATE = 11025  # Low-res PCM mono for fast, lightweight FFT correlation
 WINDOW_MS = 60       # Window size for correlation sliding search
 STEP_MS = 20         # Step size for sliding search
 CONFIDENCE_THRESHOLD = 0.85
+INTRO_LOSS_TOLERANCE_SEC = 2.0  # Max intro/outro loss before preferring a cleaner take over higher bitrate/SBR
 
 
 def run_cmd(cmd):
@@ -48,6 +49,47 @@ def get_audio_duration(file_path):
         return float(out.strip())
     except (ValueError, TypeError):
         return 0.0
+
+
+def get_audio_quality(file_path):
+    """Probes audio stream profile, sample rate, and bitrate via ffprobe."""
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=profile,sample_rate,bit_rate",
+        "-of", "default=noprint_wrappers=1",
+        file_path
+    ]
+    code, out, _ = run_cmd(cmd)
+    profile = ""
+    sample_rate = 0
+    bit_rate = 0
+    if code == 0:
+        for line in out.splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k == "profile":
+                profile = v
+            elif k == "sample_rate":
+                try:
+                    sample_rate = int(v)
+                except ValueError:
+                    pass
+            elif k == "bit_rate":
+                try:
+                    bit_rate = int(v)
+                except ValueError:
+                    pass
+    is_he_aac = (sample_rate >= 44100) or ("he-aac" in profile.lower())
+    return {
+        "profile": profile or ("HE-AAC" if is_he_aac else "LC"),
+        "sample_rate": sample_rate,
+        "bit_rate": bit_rate,
+        "is_he_aac": is_he_aac,
+    }
 
 
 def get_file_comment(file_path):
@@ -127,21 +169,27 @@ def compute_energy_envelope(pcm, sr=SAMPLE_RATE, fps=100):
     return rms, rms_norm
 
 
-def multi_capture_alignment(file1, file2, verbose=False):
-    pcm1 = extract_pcm(file1)
-    pcm2 = extract_pcm(file2)
+def _get_cached_envelope(file_path, fps=100, pcm_cache=None):
+    if pcm_cache is not None and file_path in pcm_cache:
+        return pcm_cache[file_path]
+    pcm = extract_pcm(file_path)
+    dur = len(pcm) / SAMPLE_RATE
+    raw_env, env = compute_energy_envelope(pcm, SAMPLE_RATE, fps=fps)
+    res = (dur, raw_env, env)
+    if pcm_cache is not None:
+        pcm_cache[file_path] = res
+    return res
 
-    dur1 = len(pcm1) / SAMPLE_RATE
-    dur2 = len(pcm2) / SAMPLE_RATE
+
+def multi_capture_alignment(file1, file2, verbose=False, pcm_cache=None):
+    fps = 100  # 10ms resolution
+    dur1, raw_env1, env1 = _get_cached_envelope(file1, fps=fps, pcm_cache=pcm_cache)
+    dur2, raw_env2, env2 = _get_cached_envelope(file2, fps=fps, pcm_cache=pcm_cache)
 
     if dur1 < 45.0 or dur2 < 45.0:
         if verbose:
             print(f"    [ALIGN DEBUG] Durations too short ({dur1:.1f}s, {dur2:.1f}s)")
         return None
-
-    fps = 100  # 10ms resolution
-    raw_env1, env1 = compute_energy_envelope(pcm1, SAMPLE_RATE, fps=fps)
-    raw_env2, env2 = compute_energy_envelope(pcm2, SAMPLE_RATE, fps=fps)
 
     if len(env1) < fps * 40 or len(env2) < fps * 40:
         return None
@@ -297,6 +345,7 @@ def execute_lossless_trim(input_path, trim_start, trim_end, out_path, trim_comme
 
 
 def write_jukebox_companion_txt(txt_path, trim_info, artist, title):
+    q = trim_info.get("primary_quality") or {}
     lines = [
         f"title: {title}",
         f"artist: {artist}",
@@ -307,11 +356,43 @@ def write_jukebox_companion_txt(txt_path, trim_info, artist, title):
         f"trim_method: {trim_info['method']}",
         f"trim_confidence: {trim_info['confidence']:.2f}",
         f"source_take: {os.path.basename(trim_info['primary_file'])}",
+        f"source_profile: {q.get('profile', 'unknown')}",
+        f"source_sample_rate: {q.get('sample_rate', 0)}",
         f"compared_take: {os.path.basename(trim_info['compared_file'])}",
         f"norm_corr: {trim_info.get('norm_corr', 0.0):.4f}"
     ]
     with open(txt_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+
+
+def select_best_alignment(valid_aligns, qualities, intro_loss_tolerance=INTRO_LOSS_TOLERANCE_SEC):
+    """
+    Ranks validated alignment pairs to prefer 44.1 kHz / HE-AAC takes over
+    legacy 22.05 kHz AAC-LC takes, without sacrificing a clean intro/outro
+    when a DJ talked over a higher-quality take.
+    """
+    if not valid_aligns:
+        return None
+
+    max_trimmed_dur = max(a["trim_end"] - a["trim_start"] for a in valid_aligns)
+
+    def rank_key(a):
+        q = qualities.get(a["primary_file"], {})
+        trimmed_dur = a["trim_end"] - a["trim_start"]
+        clean_bounds = 1 if trimmed_dur >= (max_trimmed_dur - intro_loss_tolerance) else 0
+        quality_tier = 1 if q.get("is_he_aac") else 0
+        return (
+            clean_bounds,
+            quality_tier,
+            q.get("sample_rate", 0),
+            round(a["confidence"], 3),
+            round(trimmed_dur, 1),
+            q.get("bit_rate", 0),
+        )
+
+    best = max(valid_aligns, key=rank_key)
+    best["primary_quality"] = qualities.get(best["primary_file"], {})
+    return best
 
 
 def analyze_song(artist, title, raw_paths, jukebox_dir, threshold=CONFIDENCE_THRESHOLD, verbose=False):
@@ -349,23 +430,39 @@ def analyze_song(artist, title, raw_paths, jukebox_dir, threshold=CONFIDENCE_THR
             "primary_file": raw_paths[0] if raw_paths else None
         }
 
-    # 3. 2+ takes exist: Pairwise cross-correlation divergence
-    best_align = None
-    for i in range(len(raw_paths)):
-        for j in range(len(raw_paths)):
+    # 3. 2+ takes exist: Probe stream quality and run pairwise cross-correlation
+    qualities = {p: get_audio_quality(p) for p in raw_paths}
+    ordered_paths = sorted(
+        raw_paths,
+        key=lambda p: (
+            -int(qualities[p]["is_he_aac"]),
+            -qualities[p]["sample_rate"],
+            -qualities[p]["bit_rate"],
+            p,
+        ),
+    )
+
+    pcm_cache = {}
+    valid_aligns = []
+    best_rejected_conf = 0.0
+    for i in range(len(ordered_paths)):
+        for j in range(len(ordered_paths)):
             if i == j:
                 continue
             if verbose:
-                print(f"    [ANALYZE] Correlating: {os.path.basename(raw_paths[i])} vs {os.path.basename(raw_paths[j])}")
-            align_res = multi_capture_alignment(raw_paths[i], raw_paths[j], verbose=verbose)
-            if align_res and align_res["confidence"] >= threshold:
-                if best_align is None or align_res["confidence"] > best_align["confidence"]:
-                    best_align = align_res
-                    if best_align["confidence"] >= 0.95:
-                        break
-        if best_align and best_align["confidence"] >= 0.95:
-            break
+                q_i = qualities[ordered_paths[i]]
+                print(f"    [ANALYZE] Correlating: {os.path.basename(ordered_paths[i])} "
+                      f"({q_i['profile']} {q_i['sample_rate']}Hz) vs {os.path.basename(ordered_paths[j])}")
+            align_res = multi_capture_alignment(
+                ordered_paths[i], ordered_paths[j], verbose=verbose, pcm_cache=pcm_cache
+            )
+            if align_res:
+                if align_res["confidence"] >= threshold:
+                    valid_aligns.append(align_res)
+                elif align_res["confidence"] > best_rejected_conf:
+                    best_rejected_conf = align_res["confidence"]
 
+    best_align = select_best_alignment(valid_aligns, qualities)
     if best_align and best_align["confidence"] >= threshold:
         best_align["status"] = "ready_to_mint"
         best_align["canonical_m4a"] = canonical_m4a
@@ -376,10 +473,10 @@ def analyze_song(artist, title, raw_paths, jukebox_dir, threshold=CONFIDENCE_THR
     # 4. Takes exist but correlation failed to meet quality threshold
     return {
         "status": "correlation_ambiguous",
-        "duration": get_audio_duration(raw_paths[0]),
-        "confidence": best_align["confidence"] if best_align else 0.0,
+        "duration": get_audio_duration(ordered_paths[0]),
+        "confidence": best_rejected_conf,
         "raw_takes_count": len(raw_paths),
-        "primary_file": raw_paths[0]
+        "primary_file": ordered_paths[0]
     }
 
 
@@ -428,11 +525,13 @@ def process_library(recordings_dir, jukebox_dir, is_apply=False, threshold=CONFI
             conf = res["confidence"]
             src_take = os.path.basename(res["primary_file"])
             ref_take = os.path.basename(res["compared_file"])
+            q = res.get("primary_quality") or {}
+            qual_str = f" [{q['profile']} {q['sample_rate']}Hz]" if q.get("sample_rate") else ""
 
             if not quiet or is_apply:
                 print(f"✨ [MINTABLE]  \"{title}\" by {artist} ({res['raw_takes_count']} takes): "
                       f"trim [{t_start:.2f}s -> {t_end:.2f}s] (dur: {new_dur:.1f}s / raw: {orig_dur:.1f}s, "
-                      f"conf: {conf:.2f}, source: {src_take} vs {ref_take})")
+                      f"conf: {conf:.2f}, source: {src_take}{qual_str} vs {ref_take})")
 
             if is_apply:
                 comment_tag = f"trimmed=true;start={t_start:.3f};end={t_end:.3f};method=cross_correlation_divergence;conf={conf:.2f}"
