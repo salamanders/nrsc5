@@ -1,5 +1,5 @@
 /*
- * hdc2aac_remux.c - In-memory lossless remuxer from HDC frames to AAC-LC ADTS
+ * hdc2aac_remux.c - In-memory lossless remuxer from HDC frames to AAC/HE-AAC ADTS
  */
 
 #include <stdio.h>
@@ -17,6 +17,9 @@
 #define ID_CPE           1
 #define ID_FIL           6
 #define ID_END           7
+
+#define EXT_SBR_DATA     0xD
+#define MAX_FIL_BYTES    269
 
 #define ONLY_LONG_SEQUENCE   0
 #define LONG_START_SEQUENCE  1
@@ -439,6 +442,7 @@ typedef struct {
     } tns[2];
     channel_span_t ch[2];
     int has_fil;
+    size_t sbr_from, sbr_nbits;
 } parsed_frame_t;
 
 static int parse_channel(bitreader_t *br, ics_t *ics, channel_span_t *ch)
@@ -519,10 +523,13 @@ static int parse_hdc_frame(const uint8_t *buf, size_t nbytes,
         }
     }
 
-    if (!br_overrun(&br) && br_peek(&br, LEN_SE_ID) == ID_FIL) {
+    if (br.pos + LEN_SE_ID + 1 <= br.nbytes * 8 &&
+        br_peek(&br, LEN_SE_ID) == ID_FIL) {
         br_bits(&br, LEN_SE_ID);
         if (br_bit(&br)) {
             p->has_fil = 1;
+            p->sbr_from = br.pos;
+            p->sbr_nbits = br.nbytes * 8 - br.pos;
         }
     }
 
@@ -569,6 +576,37 @@ static void emit_channel_body(bitwriter_t *bw, const bitreader_t *src,
     wb_copy(bw, src, ch->spec_from, ch->spec_to - ch->spec_from);
 }
 
+/* Emit a standard MPEG-4 AAC fill_element carrying EXT_SBR_DATA (0xD).
+ * For stereo-core HDC frames (CPE), sbr_data() is bit-for-bit identical
+ * to standard HE-AAC SBR once wrapped in ID_FIL + count + EXT_SBR_DATA. */
+static void emit_sbr_fil(bitwriter_t *bw, const bitreader_t *src,
+                         size_t sbr_from, size_t sbr_nbits)
+{
+    size_t ext_bits, cnt, pad;
+
+    if (sbr_nbits == 0)
+        return;
+
+    ext_bits = 4 + sbr_nbits;
+    cnt = (ext_bits + 7) / 8;
+    if (cnt == 0 || cnt > MAX_FIL_BYTES)
+        return;
+
+    pad = cnt * 8 - ext_bits;
+
+    wb_bits(bw, ID_FIL, LEN_SE_ID);
+    if (cnt < 15) {
+        wb_bits(bw, (uint32_t)cnt, 4);
+    } else {
+        wb_bits(bw, 15, 4);
+        wb_bits(bw, (uint32_t)(cnt - 14), 8);
+    }
+    wb_bits(bw, EXT_SBR_DATA, 4);
+    wb_copy(bw, src, sbr_from, sbr_nbits);
+    if (pad > 0)
+        wb_bits(bw, 0, (int)pad);
+}
+
 static size_t emit_raw_block(bitwriter_t *bw, const bitreader_t *src,
                              const parsed_frame_t *p)
 {
@@ -584,6 +622,8 @@ static size_t emit_raw_block(bitwriter_t *bw, const bitreader_t *src,
             wb_copy(bw, src, p->ms_from, p->ms_len);
         emit_channel_body(bw, src, p, 0, 0);
         emit_channel_body(bw, src, p, 1, 0);
+        if (p->has_fil)
+            emit_sbr_fil(bw, src, p->sbr_from, p->sbr_nbits);
     } else {
         wb_bits(bw, ID_SCE, LEN_SE_ID);
         wb_bits(bw, 0, LEN_TAG);

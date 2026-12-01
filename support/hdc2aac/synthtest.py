@@ -391,6 +391,20 @@ def parse_aac_element(r, codec):
     else:
         raise AssertionError("unexpected element id %d" % eid)
 
+    fil_sbr_bits = None
+    if r.peek(3) == ID_FIL:
+        r.bits(3)
+        cnt = r.bits(4)
+        if cnt == 15:
+            cnt += r.bits(8) - 1
+        assert cnt > 0, "empty FIL element"
+        ext_type = r.bits(4)
+        assert ext_type == 0xD, "expected EXT_SBR_DATA (0xD), got %d" % ext_type
+        fil_sbr_bits = [r.bit() for _ in range(cnt * 8 - 4)]
+
+    frame["fil"] = fil_sbr_bits is not None
+    frame["sbr_bits"] = fil_sbr_bits
+
     end = r.peek(3)
     assert end == ID_END, "expected END element, got %d" % end
     return frame
@@ -441,17 +455,17 @@ def parse_hdc_frame(data, codec):
                     "ncoef": ncoef})
 
     has_fil = False
-    try:
-        if r.peek(3) == ID_FIL:
-            r.bits(3)
-            amp = r.bit()
-            if amp:
-                has_fil = True              # rest is SBR: ignored by tool
-    except EOFError:
-        pass
+    sbr_bits = None
+    if r.pos + 4 <= len(r.data) * 8 and r.peek(3) == ID_FIL:
+        r.bits(3)
+        amp = r.bit()
+        if amp:
+            has_fil = True
+            sbr_bits = bits_between(r.data, r.pos, len(r.data) * 8)
 
     return {"stereo": stereo, **ics, "ms_present": ms_present,
-            "ms_hex": ms_hex, "tns": tns_list, "ch": chs, "fil": has_fil}
+            "ms_hex": ms_hex, "tns": tns_list, "ch": chs, "fil": has_fil,
+            "sbr_bits": sbr_bits}
 
 # ------------------------------------------------------------------ #
 # generator                                                          #
@@ -559,8 +573,10 @@ def gen_frame(codec, rng):
     has_fil = rng.random() < 0.5
     if has_fil:
         w.w(ID_FIL, 3)
-        w.wb(1)                                 # SBR follows (dropped by tool)
-        w.w(rng.getrandbits(32), 32)
+        w.wb(1)                                 # SBR follows
+        sbr_n = rng.choice((32, 80, 160, 240))  # exercises both cnt < 15 and cnt >= 15
+        for _ in range(sbr_n):
+            w.wb(rng.getrandbits(1))
 
     w.align()
     payload = w.to_bytes()
@@ -668,6 +684,19 @@ def cmd_verify(outdir, aac_path):
             diff_field(pre + ".out.ms_hex", I["ms_hex"], O["ms_hex"],
                        errors)
 
+        if I["stereo"] and I["fil"]:
+            diff_field(pre + ".out.fil", True, O["fil"], errors)
+            if O["fil"]:
+                want_sbr = I["sbr_bits"]
+                got_sbr = O["sbr_bits"]
+                diff_field(pre + ".sbr VERBATIM", want_sbr,
+                           got_sbr[:len(want_sbr)], errors)
+                pad = got_sbr[len(want_sbr):]
+                if len(pad) >= 8 or any(pad):
+                    errors.append("%s.sbr pad invalid: %r" % (pre, pad))
+        else:
+            diff_field(pre + ".out.fil", False, O["fil"], errors)
+
         for c in range(len(I["ch"])):
             p = "%s.ch%d" % (pre, c)
             ic, oc = I["ch"][c], O["ch"][c]
@@ -689,8 +718,8 @@ def cmd_verify(outdir, aac_path):
         for err in errors[:40]:
             print("  " + err)
         sys.exit(1)
-    print("VERIFY OK: %d frames; section+scalefactor and spectral spans "
-          "bit-identical between HDC input and AAC output." % len(exp))
+    print("VERIFY OK: %d frames; section+scalefactor, spectral, and stereo SBR "
+          "spans bit-identical between HDC input and AAC output." % len(exp))
 
 
 def main(argv):
