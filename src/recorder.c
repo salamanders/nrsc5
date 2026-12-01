@@ -36,6 +36,7 @@ typedef struct {
 typedef struct {
     uint8_t data[MAX_FRAME_BYTES + 7];
     size_t len;
+    int has_sbr;
 } preroll_frame_t;
 
 typedef struct active_track {
@@ -52,6 +53,7 @@ typedef struct active_track {
     unsigned long packets_preroll;
     unsigned long packets_body;
     unsigned long packets_postroll;
+    int has_sbr;
 
     int is_postroll;
     size_t postroll_frames_remaining;
@@ -191,12 +193,334 @@ static active_track_t *get_primary_track(song_recorder_t *rec)
 }
 
 /* ------------------------------------------------------------------ */
+/* MP4 Explicit Backwards-Compatible HE-AAC Signaling (ISO 14496-3)   */
+/*                                                                    */
+/* ffmpeg's aac_adtstoasc writes a 2-byte AAC-LC AudioSpecificConfig  */
+/* (13 90 stereo / 13 88 mono @ 22.05 kHz), relying on implicit SBR.  */
+/* Appending the 3-byte syncExtension (56 E5 A0: sync=0x2B7, AOT=5    */
+/* SBR, sbrPresentFlag=1, extSamplingFreqIdx=4 [44.1 kHz]) inside     */
+/* moov/trak/mdia/minf/stbl/stsd/mp4a/esds gives explicit HE-AAC      */
+/* signaling across strict players (Apple/CoreAudio, Sonos, car HUs)  */
+/* with zero re-encoding.                                             */
+
+static uint32_t mp4_rd_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
+}
+
+static uint64_t mp4_rd_be64(const uint8_t *p)
+{
+    return ((uint64_t)mp4_rd_be32(p) << 32) | (uint64_t)mp4_rd_be32(p + 4);
+}
+
+static void mp4_wr_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)((v >> 24) & 0xFF);
+    p[1] = (uint8_t)((v >> 16) & 0xFF);
+    p[2] = (uint8_t)((v >> 8)  & 0xFF);
+    p[3] = (uint8_t)(v & 0xFF);
+}
+
+static int mp4_find_box(const uint8_t *buf, size_t start, size_t end,
+                        const char type[4], size_t *out_off, size_t *out_size)
+{
+    size_t pos = start;
+    while (pos + 8 <= end) {
+        uint32_t sz = mp4_rd_be32(buf + pos);
+        if (sz == 0) {
+            sz = (uint32_t)(end - pos);
+        }
+        if (sz < 8 || (size_t)sz > end - pos)
+            return -1;
+        if (memcmp(buf + pos + 4, type, 4) == 0) {
+            *out_off = pos;
+            *out_size = (size_t)sz;
+            return 0;
+        }
+        pos += (size_t)sz;
+    }
+    return -1;
+}
+
+/* Parse an ISO/IEC 14496-1 base descriptor header (tag + 1..4 byte size). */
+static int mp4_read_descr(const uint8_t *buf, size_t end, size_t *pos,
+                          uint8_t *tag, size_t *len_last_off, size_t *payload_len)
+{
+    size_t p = *pos;
+    size_t len = 0;
+    int i;
+
+    if (p + 2 > end)
+        return -1;
+
+    *tag = buf[p++];
+    for (i = 0; i < 4; i++) {
+        uint8_t b;
+        if (p >= end)
+            return -1;
+        b = buf[p++];
+        len = (len << 7) | (size_t)(b & 0x7F);
+        *len_last_off = p - 1;
+        if ((b & 0x80) == 0)
+            break;
+    }
+    if (i == 4 || len > end - p)
+        return -1;
+
+    *pos = p;
+    *payload_len = len;
+    return 0;
+}
+
+static int mp4_stream_copy(FILE *src, FILE *dst, uint64_t nbytes)
+{
+    uint8_t buf[65536];
+    uint64_t rem = nbytes;
+    while (rem > 0) {
+        size_t chunk = (rem < sizeof(buf)) ? (size_t)rem : sizeof(buf);
+        if (fread(buf, 1, chunk, src) != chunk)
+            return -1;
+        if (fwrite(buf, 1, chunk, dst) != chunk)
+            return -1;
+        rem -= chunk;
+    }
+    return 0;
+}
+
+/*
+ * Returns 1 if explicit HE-AAC ASC was patched in, 0 if skipped/already
+ * explicit, or -1 on error (original file is always left intact on failure).
+ */
+static int mp4_patch_explicit_heaac(const char *path)
+{
+    static const uint8_t sbr_ext[3] = { 0x56, 0xE5, 0xA0 };
+    FILE *in = NULL;
+    FILE *out = NULL;
+    uint8_t *moov = NULL;
+    char tmp_path[MAX_PATH_LEN * 4 + 16];
+    int ret = 0;
+
+    in = fopen(path, "rb");
+    if (!in)
+        return -1;
+
+    if (fseeko(in, 0, SEEK_END) != 0)
+        goto done;
+    off_t fsize_off = ftello(in);
+    if (fsize_off < 8 || fseeko(in, 0, SEEK_SET) != 0)
+        goto done;
+    uint64_t file_size = (uint64_t)fsize_off;
+
+    /* Locate top-level mdat and moov boxes */
+    uint64_t off = 0;
+    uint64_t max_mdat_end = 0;
+    uint64_t moov_off = 0;
+    uint64_t moov_size = 0;
+    int moov_found = 0;
+    int moov_is_32bit = 0;
+
+    while (off + 8 <= file_size) {
+        uint8_t hdr[16];
+        if (fseeko(in, (off_t)off, SEEK_SET) != 0 || fread(hdr, 1, 8, in) != 8)
+            goto done;
+        uint32_t sz32 = mp4_rd_be32(hdr);
+        uint64_t sz = sz32;
+        if (sz32 == 1) {
+            if (off + 16 > file_size || fread(hdr + 8, 1, 8, in) != 8)
+                goto done;
+            sz = mp4_rd_be64(hdr + 8);
+            if (sz < 16 || sz > file_size - off)
+                goto done;
+        } else if (sz32 == 0) {
+            sz = file_size - off;
+        } else if (sz < 8 || sz > file_size - off) {
+            goto done;
+        }
+
+        if (memcmp(hdr + 4, "mdat", 4) == 0) {
+            if (off + sz > max_mdat_end)
+                max_mdat_end = off + sz;
+        } else if (memcmp(hdr + 4, "moov", 4) == 0) {
+            moov_off = off;
+            moov_size = sz;
+            moov_found = 1;
+            moov_is_32bit = (sz32 >= 8);
+        }
+        off += sz;
+    }
+
+    /* Only patch when moov follows all mdat boxes so stco/co64 offsets stay valid */
+    if (!moov_found || !moov_is_32bit || moov_size < 16 ||
+        moov_size > (16u * 1024u * 1024u) || max_mdat_end > moov_off ||
+        moov_size + 3 > 0xFFFFFFFFu) {
+        goto done;
+    }
+
+    moov = malloc((size_t)moov_size);
+    if (!moov) {
+        ret = -1;
+        goto done;
+    }
+    if (fseeko(in, (off_t)moov_off, SEEK_SET) != 0 ||
+        fread(moov, 1, (size_t)moov_size, in) != (size_t)moov_size) {
+        ret = -1;
+        goto done;
+    }
+
+    /* Walk moov -> trak (skip non-audio tracks like cover art) -> ... -> esds */
+    size_t trak_pos = 8;
+    size_t insert_off = 0;
+    size_t box_offs[8] = { 0 };
+    size_t descr_len_offs[3] = { 0 };
+    int found_asc = 0;
+
+    while (trak_pos + 8 <= (size_t)moov_size) {
+        uint32_t tsz = mp4_rd_be32(moov + trak_pos);
+        if (tsz < 8 || (size_t)tsz > (size_t)moov_size - trak_pos)
+            break;
+        if (memcmp(moov + trak_pos + 4, "trak", 4) == 0) {
+            size_t trak_end = trak_pos + (size_t)tsz;
+            size_t mdia_off, mdia_sz, minf_off, minf_sz, stbl_off, stbl_sz;
+            size_t stsd_off, stsd_sz, mp4a_off, mp4a_sz, esds_off, esds_sz;
+
+            if (mp4_find_box(moov, trak_pos + 8, trak_end, "mdia", &mdia_off, &mdia_sz) == 0 &&
+                mp4_find_box(moov, mdia_off + 8, mdia_off + mdia_sz, "minf", &minf_off, &minf_sz) == 0 &&
+                mp4_find_box(moov, minf_off + 8, minf_off + minf_sz, "stbl", &stbl_off, &stbl_sz) == 0 &&
+                mp4_find_box(moov, stbl_off + 8, stbl_off + stbl_sz, "stsd", &stsd_off, &stsd_sz) == 0 &&
+                stsd_sz >= 16 &&
+                mp4_find_box(moov, stsd_off + 16, stsd_off + stsd_sz, "mp4a", &mp4a_off, &mp4a_sz) == 0 &&
+                mp4a_sz >= 36 &&
+                mp4_find_box(moov, mp4a_off + 36, mp4a_off + mp4a_sz, "esds", &esds_off, &esds_sz) == 0 &&
+                esds_sz >= 12) {
+
+                size_t p = esds_off + 12;
+                size_t esds_end = esds_off + esds_sz;
+                uint8_t tag = 0;
+                size_t es_len_off = 0, es_len = 0;
+                size_t dcd_len_off = 0, dcd_len = 0;
+                size_t dsi_len_off = 0, dsi_len = 0;
+
+                if (mp4_read_descr(moov, esds_end, &p, &tag, &es_len_off, &es_len) == 0 &&
+                    tag == 0x03 && es_len >= 3) {
+                    size_t es_end = p + es_len;
+                    uint8_t es_flags = moov[p + 2];
+                    p += 3;
+                    if (es_flags & 0x80) p += 2; /* streamDependenceFlag */
+                    if ((es_flags & 0x40) && p < es_end) {
+                        uint8_t url_len = moov[p++];
+                        p += url_len;
+                    }
+                    if (es_flags & 0x20) p += 2; /* OCRstreamFlag */
+
+                    if (p < es_end &&
+                        mp4_read_descr(moov, es_end, &p, &tag, &dcd_len_off, &dcd_len) == 0 &&
+                        tag == 0x04 && dcd_len >= 13 && moov[p] == 0x40) {
+                        size_t dcd_end = p + dcd_len;
+                        p += 13; /* DecoderConfigDescriptor fixed fields */
+
+                        if (p < dcd_end &&
+                            mp4_read_descr(moov, dcd_end, &p, &tag, &dsi_len_off, &dsi_len) == 0 &&
+                            tag == 0x05 && dsi_len == 2 &&
+                            moov[p] == 0x13 && (moov[p + 1] == 0x90 || moov[p + 1] == 0x88) &&
+                            (moov[es_len_off]  & 0x7F) + 3 < 0x80 &&
+                            (moov[dcd_len_off] & 0x7F) + 3 < 0x80 &&
+                            (moov[dsi_len_off] & 0x7F) + 3 < 0x80) {
+
+                            box_offs[0] = 0;        /* moov */
+                            box_offs[1] = trak_pos;
+                            box_offs[2] = mdia_off;
+                            box_offs[3] = minf_off;
+                            box_offs[4] = stbl_off;
+                            box_offs[5] = stsd_off;
+                            box_offs[6] = mp4a_off;
+                            box_offs[7] = esds_off;
+                            descr_len_offs[0] = es_len_off;
+                            descr_len_offs[1] = dcd_len_off;
+                            descr_len_offs[2] = dsi_len_off;
+                            insert_off = p + 2;
+                            found_asc = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        trak_pos += (size_t)tsz;
+    }
+
+    if (!found_asc)
+        goto done;
+
+    for (int i = 0; i < 8; i++) {
+        uint32_t cur_sz = mp4_rd_be32(moov + box_offs[i]);
+        mp4_wr_be32(moov + box_offs[i], cur_sz + 3u);
+    }
+    for (int i = 0; i < 3; i++) {
+        moov[descr_len_offs[i]] = (uint8_t)(moov[descr_len_offs[i]] + 3u);
+    }
+
+    snprintf(tmp_path, sizeof(tmp_path), "%s.heaac.tmp", path);
+    out = fopen(tmp_path, "wb");
+    if (!out) {
+        ret = -1;
+        goto done;
+    }
+
+    if (fseeko(in, 0, SEEK_SET) != 0 ||
+        mp4_stream_copy(in, out, moov_off) != 0 ||
+        fwrite(moov, 1, insert_off, out) != insert_off ||
+        fwrite(sbr_ext, 1, sizeof(sbr_ext), out) != sizeof(sbr_ext) ||
+        fwrite(moov + insert_off, 1, (size_t)moov_size - insert_off, out) != (size_t)moov_size - insert_off) {
+        ret = -1;
+        goto done;
+    }
+
+    uint64_t tail_off = moov_off + moov_size;
+    if (tail_off < file_size) {
+        if (fseeko(in, (off_t)tail_off, SEEK_SET) != 0 ||
+            mp4_stream_copy(in, out, file_size - tail_off) != 0) {
+            ret = -1;
+            goto done;
+        }
+    }
+
+    if (fclose(out) != 0) {
+        out = NULL;
+        ret = -1;
+        goto done;
+    }
+    out = NULL;
+
+    fclose(in);
+    in = NULL;
+
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        ret = -1;
+        goto done;
+    }
+
+    ret = 1;
+
+done:
+    if (out) {
+        fclose(out);
+        unlink(tmp_path);
+    }
+    if (in) fclose(in);
+    free(moov);
+    return ret;
+}
+
+/* ------------------------------------------------------------------ */
 /* Background Worker for Non-Blocking Remuxing                       */
 
 typedef struct {
     char input_aac_path[MAX_PATH_LEN * 2];
     char tmp_art_path[MAX_PATH_LEN * 4];
     int has_art;
+    int has_sbr;
     char final_audio_path[MAX_PATH_LEN * 4];
     char title[256];
     char artist[256];
@@ -286,6 +610,14 @@ static void *remux_worker_thread(void *arg)
         unlink(job->final_audio_path);
         log_error("[RECORDER] Failed to finalize \"%s\": ffmpeg remux error or empty output (unlinked)", job->title);
     } else {
+        int explicit_heaac = 0;
+        if (job->has_sbr) {
+            explicit_heaac = (mp4_patch_explicit_heaac(job->final_audio_path) == 1);
+            if (!explicit_heaac) {
+                log_warn("[RECORDER] Could not patch explicit HE-AAC signaling on \"%s\" (keeping implicit SBR)", job->title);
+            }
+        }
+
         /* Write companion info text file alongside the M4A */
         char txt_path[MAX_PATH_LEN * 4];
         strncpy(txt_path, job->final_audio_path, sizeof(txt_path) - 1);
@@ -299,6 +631,8 @@ static void *remux_worker_thread(void *arg)
             fprintf(txt_fp, "title: %s\n", job->title);
             fprintf(txt_fp, "artist: %s\n", job->artist);
             fprintf(txt_fp, "album: %s\n", job->album[0] ? job->album : "");
+            fprintf(txt_fp, "sbr_signaling: %s\n",
+                    !job->has_sbr ? "aac_lc" : (explicit_heaac ? "explicit_he_aac" : "implicit_he_aac"));
             fprintf(txt_fp, "offset_front_sec: %.3f\n", job->offset_front_sec);
             fprintf(txt_fp, "offset_end_sec: %.3f\n", job->offset_end_sec);
             fprintf(txt_fp, "meta_duration_sec: %.3f\n", job->meta_duration_sec);
@@ -312,12 +646,13 @@ static void *remux_worker_thread(void *arg)
 
         unsigned int mins = (unsigned int)(job->duration_sec / 60);
         unsigned int secs = (unsigned int)(job->duration_sec) % 60;
-        log_info("[RECORDER] Saved: \"%s\" by \"%s\"%s%s%s (%u:%02u, %lu packets%s, offsets: front=%.2fs, end=%.2fs) -> %s",
+        log_info("[RECORDER] Saved: \"%s\" by \"%s\"%s%s%s (%u:%02u, %lu packets%s%s, offsets: front=%.2fs, end=%.2fs) -> %s",
                  job->title, job->artist,
                  job->album[0] ? " (Album: \"" : "",
                  job->album[0] ? job->album : "",
                  job->album[0] ? "\")" : "",
                  mins, secs, job->packets,
+                 explicit_heaac ? ", HE-AAC explicit" : (job->has_sbr ? ", HE-AAC implicit" : ""),
                  job->has_art ? ", embedded art" : "",
                  job->offset_front_sec, job->offset_end_sec,
                  job->final_audio_path);
@@ -338,7 +673,7 @@ static unsigned long g_song_seq = 0;
 /* ------------------------------------------------------------------ */
 /* Song Lifecycle: Finalize & Open                                    */
 
-static void finalize_track(song_recorder_t *rec, active_track_t *track)
+static void finalize_track(song_recorder_t *rec, active_track_t *track, int synchronous)
 {
     if (!track->tmp_fp) return;
 
@@ -397,6 +732,7 @@ static void finalize_track(song_recorder_t *rec, active_track_t *track)
             snprintf(job->input_aac_path, sizeof(job->input_aac_path), "%s", staging_aac);
             snprintf(job->final_audio_path, sizeof(job->final_audio_path), "%s", final_audio);
             job->has_art = has_art;
+            job->has_sbr = track->has_sbr;
             if (has_art) {
                 snprintf(job->tmp_art_path, sizeof(job->tmp_art_path), "%s", tmp_art_path);
             }
@@ -412,17 +748,21 @@ static void finalize_track(song_recorder_t *rec, active_track_t *track)
             job->packets_body = track->packets_body;
             job->packets_postroll = track->packets_postroll;
 
-            /* Launch detached background packaging worker */
-            pthread_t tid;
-            pthread_attr_t attr;
-            pthread_attr_init(&attr);
-            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-
-            if (pthread_create(&tid, &attr, remux_worker_thread, job) != 0) {
-                log_error("[RECORDER] Failed to spawn background remux thread for \"%s\", executing synchronously", track->title);
+            if (synchronous) {
                 remux_worker_thread(job);
+            } else {
+                /* Launch detached background packaging worker */
+                pthread_t tid;
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+                if (pthread_create(&tid, &attr, remux_worker_thread, job) != 0) {
+                    log_error("[RECORDER] Failed to spawn background remux thread for \"%s\", executing synchronously", track->title);
+                    remux_worker_thread(job);
+                }
+                pthread_attr_destroy(&attr);
             }
-            pthread_attr_destroy(&attr);
             rec->total_songs_saved++;
         } else {
             log_error("[RECORDER] Out of memory allocating remux job for \"%s\"", track->title);
@@ -455,7 +795,7 @@ static void start_new_song(song_recorder_t *rec, const char *title, const char *
             log_info("[RECORDER] Track \"%s\" entered post-roll (%.2fs, %zu frames)",
                      cur->title, rec->postroll_sec, cur->postroll_frames_remaining);
         } else {
-            finalize_track(rec, cur);
+            finalize_track(rec, cur, 0);
         }
     }
 
@@ -505,6 +845,8 @@ static void start_new_song(song_recorder_t *rec, const char *title, const char *
             if (frame->len > 0) {
                 fwrite(frame->data, 1, frame->len, new_track->tmp_fp);
                 new_track->packets_preroll++;
+                if (frame->has_sbr)
+                    new_track->has_sbr = 1;
             }
         }
         log_info("[RECORDER] Prepended %lu pre-roll frames (%.2fs) to \"%s\"",
@@ -615,7 +957,7 @@ void recorder_destroy(song_recorder_t *rec, int clean_shutdown)
         active_track_t *next = t->next;
         if (t->tmp_fp) {
             if (clean_shutdown) {
-                finalize_track(rec, t);
+                finalize_track(rec, t, 1);
             } else {
                 fclose(t->tmp_fp);
                 t->tmp_fp = NULL;
@@ -664,12 +1006,16 @@ void recorder_on_hdc(song_recorder_t *rec, unsigned int program, const uint8_t *
     if (aac_len == 0)
         return;
 
+    int frame_has_sbr = hdc2aac_remux_last_had_sbr(rec->remuxer);
+
     /* Feed frame to all currently active tracks */
     active_track_t **curr_ptr = &rec->tracks;
     while (*curr_ptr) {
         active_track_t *track = *curr_ptr;
         if (track->tmp_fp) {
             fwrite(aac_buf, 1, aac_len, track->tmp_fp);
+            if (frame_has_sbr)
+                track->has_sbr = 1;
             if (track->is_postroll) {
                 track->packets_postroll++;
                 if (track->postroll_frames_remaining > 0) {
@@ -677,7 +1023,7 @@ void recorder_on_hdc(song_recorder_t *rec, unsigned int program, const uint8_t *
                 }
                 if (track->postroll_frames_remaining == 0) {
                     /* Finalize track and unlink from active list */
-                    finalize_track(rec, track);
+                    finalize_track(rec, track, 0);
                     *curr_ptr = track->next;
                     free(track);
                     continue;
@@ -694,6 +1040,7 @@ void recorder_on_hdc(song_recorder_t *rec, unsigned int program, const uint8_t *
         preroll_frame_t *slot = &rec->preroll[rec->preroll_head];
         memcpy(slot->data, aac_buf, aac_len);
         slot->len = aac_len;
+        slot->has_sbr = frame_has_sbr;
         rec->preroll_head = (rec->preroll_head + 1) % rec->preroll_capacity;
         if (rec->preroll_count < rec->preroll_capacity) {
             rec->preroll_count++;

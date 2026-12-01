@@ -32,6 +32,12 @@ size_t hdc2aac_remux_frame(hdc2aac_remuxer_t *remuxer,
                            const uint8_t *hdc_data, size_t hdc_len,
                            uint8_t *out_buf, size_t out_buf_max);
 
+/*
+ * Returns 1 if the most recent successful hdc2aac_remux_frame() call emitted
+ * an HE-AAC SBR fill element (EXT_SBR_DATA), or 0 otherwise.
+ */
+int hdc2aac_remux_last_had_sbr(const hdc2aac_remuxer_t *remuxer);
+
 #ifdef __cplusplus
 }
 #endif
