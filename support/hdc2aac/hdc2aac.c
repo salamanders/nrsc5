@@ -11,10 +11,11 @@
  *
  *   - No decode/re-encode happens anywhere: every coefficient bit of the
  *     core layer is copied verbatim.
- *   - For stereo-core (CPE) frames, the SBR extension (high-band
- *     reconstruction) is preserved verbatim inside a standard AAC
- *     ID_FIL / EXT_SBR_DATA payload, yielding full 44.1 kHz HE-AAC output.
- *     Mono-core (SCE) SBR/PS extensions are still dropped in this version.
+ *   - The SBR extension (high-band reconstruction) is preserved inside a
+ *     standard AAC ID_FIL / EXT_SBR_DATA payload for both stereo-core (CPE)
+ *     and mono-core (SCE, stripping the 1 extra HDC reserved bit) frames,
+ *     yielding full 44.1 kHz HE-AAC output.  (DRM Parametric Stereo
+ *     extensions inside mono SBR are not translated to MPEG-4 PS.)
  *
  * Input:  the "--dump-hdc" stream produced by nrsc5: a series of HDC
  *         packets, each prefixed with a 7-byte ADTS header (which lies
@@ -710,16 +711,77 @@ static void emit_channel_body(bitwriter_t *bw, const bitreader_t *src,
     wb_copy(bw, src, ch->spec_from, ch->spec_to - ch->spec_from);
 }
 
+/* Locate the single HDC-only reserved bit inside sbr_single_channel_element
+ * (libfaad/sbr_syntax.c:399, immediately after bs_data_extra [+ 4 reserved
+ * bits]).  Returns 0 and sets *skip_pos on success, or -1 if truncated. */
+static int find_mono_sbr_skip_bit(const bitreader_t *src,
+                                  size_t sbr_from, size_t sbr_nbits,
+                                  size_t *skip_pos)
+{
+    bitreader_t br = *src;
+    size_t sbr_end = sbr_from + sbr_nbits;
+
+    br.pos = sbr_from;
+
+    if (br.pos + 1 > sbr_end)
+        return -1;
+    if (br_bit(&br)) {
+        /* sbr_header(): amp_res(1)+start(4)+stop(4)+xover(3)+res(2)+e1(1)+e2(1) */
+        int extra1, extra2;
+        if (br.pos + 16 > sbr_end)
+            return -1;
+        br_bits(&br, 14);
+        extra1 = br_bit(&br);
+        extra2 = br_bit(&br);
+        if (extra1) {
+            if (br.pos + 5 > sbr_end)
+                return -1;
+            br_bits(&br, 5);
+        }
+        if (extra2) {
+            if (br.pos + 6 > sbr_end)
+                return -1;
+            br_bits(&br, 6);
+        }
+    }
+
+    /* sbr_single_channel_element(): bs_data_extra(1) [+ bs_reserved_bits_data(4)] */
+    if (br.pos + 1 > sbr_end)
+        return -1;
+    if (br_bit(&br)) {
+        if (br.pos + 4 > sbr_end)
+            return -1;
+        br_bits(&br, 4);
+    }
+
+    if (br.pos + 1 > sbr_end)
+        return -1;
+
+    *skip_pos = br.pos;
+    return 0;
+}
+
 /* Emit a standard MPEG-4 AAC fill_element carrying EXT_SBR_DATA (0xD). */
 static int emit_sbr_fil(bitwriter_t *bw, const bitreader_t *src,
-                        size_t sbr_from, size_t sbr_nbits)
+                        size_t sbr_from, size_t sbr_nbits, int stereo)
 {
-    size_t ext_bits, cnt, pad;
+    size_t skip_pos = 0;
+    size_t out_sbr_bits, ext_bits, cnt, pad;
 
     if (sbr_nbits == 0)
         return 0;
 
-    ext_bits = 4 + sbr_nbits;
+    if (stereo) {
+        out_sbr_bits = sbr_nbits;
+    } else {
+        if (find_mono_sbr_skip_bit(src, sbr_from, sbr_nbits, &skip_pos) < 0)
+            return 0;
+        out_sbr_bits = sbr_nbits - 1;
+        if (out_sbr_bits == 0)
+            return 0;
+    }
+
+    ext_bits = 4 + out_sbr_bits;
     cnt = (ext_bits + 7) / 8;
     if (cnt == 0 || cnt > MAX_FIL_BYTES)
         return 0;
@@ -734,7 +796,14 @@ static int emit_sbr_fil(bitwriter_t *bw, const bitreader_t *src,
         wb_bits(bw, (uint32_t)(cnt - 14), 8);
     }
     wb_bits(bw, EXT_SBR_DATA, 4);
-    wb_copy(bw, src, sbr_from, sbr_nbits);
+    if (stereo) {
+        wb_copy(bw, src, sbr_from, sbr_nbits);
+    } else {
+        size_t head_bits = skip_pos - sbr_from;
+        size_t tail_bits = (sbr_from + sbr_nbits) - (skip_pos + 1);
+        wb_copy(bw, src, sbr_from, head_bits);
+        wb_copy(bw, src, skip_pos + 1, tail_bits);
+    }
     if (pad > 0)
         wb_bits(bw, 0, (int)pad);
     return 1;
@@ -757,13 +826,14 @@ static size_t emit_raw_block(bitwriter_t *bw, const bitreader_t *src,
             wb_copy(bw, src, p->ms_from, p->ms_len);
         emit_channel_body(bw, src, p, 0, 0);
         emit_channel_body(bw, src, p, 1, 0);
-        if (p->has_fil)
-            emitted = emit_sbr_fil(bw, src, p->sbr_from, p->sbr_nbits);
     } else {
         wb_bits(bw, ID_SCE, LEN_SE_ID);
         wb_bits(bw, 0, LEN_TAG);
         emit_channel_body(bw, src, p, 0, 1);
     }
+
+    if (p->has_fil)
+        emitted = emit_sbr_fil(bw, src, p->sbr_from, p->sbr_nbits, p->stereo);
 
     if (sbr_emitted)
         *sbr_emitted = emitted;
@@ -836,7 +906,7 @@ static void usage(const char *prog)
             "\n"
             "  Transcodes an nrsc5 \"--dump-hdc\" stream into a standard\n"
             "  HE-AAC / AAC-LC ADTS file without any decode/re-encode of the\n"
-            "  audio payload.  Stereo-core SBR extensions are preserved.\n", prog);
+            "  audio payload.  Stereo and mono SBR extensions are preserved.\n", prog);
 }
 
 int main(int argc, char **argv)
