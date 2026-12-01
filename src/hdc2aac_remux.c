@@ -630,29 +630,29 @@ static int find_mono_sbr_skip_bit(const bitreader_t *src,
  * For stereo-core (CPE) frames, sbr_data() is bit-for-bit identical to
  * standard HE-AAC SBR.  For mono-core (SCE) frames, the single HDC-only
  * reserved bit in sbr_single_channel_element() is stripped. */
-static void emit_sbr_fil(bitwriter_t *bw, const bitreader_t *src,
-                         size_t sbr_from, size_t sbr_nbits, int stereo)
+static int emit_sbr_fil(bitwriter_t *bw, const bitreader_t *src,
+                        size_t sbr_from, size_t sbr_nbits, int stereo)
 {
     size_t skip_pos = 0;
     size_t out_sbr_bits, ext_bits, cnt, pad;
 
     if (sbr_nbits == 0)
-        return;
+        return 0;
 
     if (stereo) {
         out_sbr_bits = sbr_nbits;
     } else {
         if (find_mono_sbr_skip_bit(src, sbr_from, sbr_nbits, &skip_pos) < 0)
-            return;
+            return 0;
         out_sbr_bits = sbr_nbits - 1;
         if (out_sbr_bits == 0)
-            return;
+            return 0;
     }
 
     ext_bits = 4 + out_sbr_bits;
     cnt = (ext_bits + 7) / 8;
     if (cnt == 0 || cnt > MAX_FIL_BYTES)
-        return;
+        return 0;
 
     pad = cnt * 8 - ext_bits;
 
@@ -674,11 +674,13 @@ static void emit_sbr_fil(bitwriter_t *bw, const bitreader_t *src,
     }
     if (pad > 0)
         wb_bits(bw, 0, (int)pad);
+    return 1;
 }
 
 static size_t emit_raw_block(bitwriter_t *bw, const bitreader_t *src,
-                             const parsed_frame_t *p)
+                             const parsed_frame_t *p, int *sbr_emitted)
 {
+    int emitted = 0;
     wb_reset(bw);
 
     if (p->stereo) {
@@ -698,7 +700,10 @@ static size_t emit_raw_block(bitwriter_t *bw, const bitreader_t *src,
     }
 
     if (p->has_fil)
-        emit_sbr_fil(bw, src, p->sbr_from, p->sbr_nbits, p->stereo);
+        emitted = emit_sbr_fil(bw, src, p->sbr_from, p->sbr_nbits, p->stereo);
+
+    if (sbr_emitted)
+        *sbr_emitted = emitted;
 
     wb_bits(bw, ID_END, LEN_SE_ID);
     wb_align(bw);
@@ -726,6 +731,7 @@ static void write_adts_header(uint8_t *h, unsigned len_total, int stereo)
 struct hdc2aac_remuxer {
     bitwriter_t bw;
     parsed_frame_t pf;
+    int last_had_sbr;
 };
 
 hdc2aac_remuxer_t *hdc2aac_remuxer_create(void)
@@ -739,15 +745,23 @@ void hdc2aac_remuxer_destroy(hdc2aac_remuxer_t *remuxer)
     free(remuxer);
 }
 
+int hdc2aac_remux_last_had_sbr(const hdc2aac_remuxer_t *remuxer)
+{
+    return remuxer ? remuxer->last_had_sbr : 0;
+}
+
 size_t hdc2aac_remux_frame(hdc2aac_remuxer_t *remuxer,
                            const uint8_t *hdc_data, size_t hdc_len,
                            uint8_t *out_buf, size_t out_buf_max)
 {
     bitreader_t src;
     size_t raw_len;
+    int sbr_emitted = 0;
 
     if (!remuxer || !hdc_data || hdc_len == 0 || !out_buf)
         return 0;
+
+    remuxer->last_had_sbr = 0;
 
     if (parse_hdc_frame(hdc_data, hdc_len, &remuxer->pf) < 0)
         return 0;
@@ -756,9 +770,11 @@ size_t hdc2aac_remux_frame(hdc2aac_remuxer_t *remuxer,
     src.nbytes = hdc_len;
     src.pos = 0;
 
-    raw_len = emit_raw_block(&remuxer->bw, &src, &remuxer->pf);
+    raw_len = emit_raw_block(&remuxer->bw, &src, &remuxer->pf, &sbr_emitted);
     if (raw_len == 0 || raw_len + 7 > out_buf_max)
         return 0;
+
+    remuxer->last_had_sbr = sbr_emitted;
 
     write_adts_header(out_buf, (unsigned)(raw_len + 7), remuxer->pf.stereo);
     memcpy(out_buf + 7, remuxer->bw.buf, raw_len);
