@@ -63,6 +63,7 @@ DEFAULT_CONFIG = {
     "filters": {
         "min_mer_db": 10.0,
         "min_bitrate_kbps": 28.0,
+        "min_lock_rate_pct": 50.0,
         "require_stereo": True,
         "preferred_nrsc5_types": [
             "Classic Rock", "Rock", "Soft Rock", "Top 40",
@@ -91,17 +92,19 @@ DEFAULT_CONFIG = {
         ],
     },
     "passes": {
+        "cycles": 3,
+        "cycle_delay_min": 15.0,
         "usb_settle_sec": 0.6,
         "usb_retry_max": 3,
         "usb_retry_backoff_sec": 15.0,
-        "pass1_sync_timeout_sec": 5.0,
-        "pass1_dwell_sec": 12.0,
-        "pass1_subprogram_dwell_sec": 8.0,
+        "pass1_sync_timeout_sec": 7.0,
+        "pass1_dwell_sec": 15.0,
+        "pass1_subprogram_dwell_sec": 10.0,
         "pass2_delay_min": 10.0,
         "pass2_rounds": 1,
         "pass2_dwell_sec": 16.0,
         "pass3_top_n": 6,
-        "pass3_dwell_min": 30.0,
+        "pass3_dwell_min": 20.0,
         "pass3_min_song_sec": 90.0,
         "pass3_keep_audio": False,
     },
@@ -815,6 +818,9 @@ def classify_station(entry, cfg):
     mer = entry.get("mer_avg_db")
     br = entry.get("bitrate_avg_kbps")
     channels = entry.get("channels", 0)
+    attempts = entry.get("probe_attempts", 0)
+    lock_rate = entry.get("lock_rate_pct", 100.0)
+    min_lock_rate = flt.get("min_lock_rate_pct", 50.0)
 
     if mer is None or mer < flt["min_mer_db"]:
         quality_ok = False
@@ -825,6 +831,9 @@ def classify_station(entry, cfg):
     if flt["require_stereo"] and channels == 1:
         quality_ok = False
         reasons.append("mono-only stream")
+    if attempts >= 2 and lock_rate < min_lock_rate:
+        quality_ok = False
+        reasons.append(f"lock rate {lock_rate:.0f}% < {min_lock_rate:.0f}%")
 
     entry["genre_status"] = genre_status
     entry["quality_ok"] = quality_ok
@@ -850,10 +859,15 @@ def compute_prelim_score(entry, cfg):
     if entry.get("channels", 0) >= 2:
         score += 5.0
 
-    # RF stability: MER (0-20)
+    # RF stability: steady-state MER + worst-case MER + lock reliability across weather (0-20)
     mer = entry.get("mer_avg_db")
+    mer_min = entry.get("mer_min_db")
     if mer is not None:
-        score += min(20.0, max(0.0, (mer - 8.0) / 10.0 * 20.0))
+        eff_mer = 0.7 * mer + 0.3 * (mer_min if mer_min is not None else mer)
+        score += min(14.0, max(0.0, (eff_mer - 8.0) / 10.0 * 14.0))
+    lock_rate = entry.get("lock_rate_pct")
+    if lock_rate is not None:
+        score += (lock_rate / 100.0) * 6.0
 
     # ID3 hygiene from Pass 1 + Pass 2 (0-20)
     spam_pats = cfg["filters"]["id3_spam_patterns"]
@@ -1128,10 +1142,14 @@ def update_station_from_probe(state, probe, cfg):
         "sample_rate": 0,
         "channels": 0,
         "sbr_preserved_pct": None,
+        "probe_attempts": 0,
+        "probe_locks": 0,
+        "lock_rate_pct": 100.0,
         "mer_samples": [],
         "ber_samples": [],
         "bitrate_samples": [],
         "mer_avg_db": None,
+        "mer_min_db": None,
         "ber_avg": None,
         "bitrate_avg_kbps": None,
         "crc_mismatches_total": 0,
@@ -1143,8 +1161,15 @@ def update_station_from_probe(state, probe, cfg):
         "filter_reasons": [],
         "prelim_score": 0.0,
         "final_score": 0.0,
+        "pass3_sessions": [],
+        "pass3_done_cycle": 0,
         "pass3": None,
     })
+
+    entry["probe_attempts"] = entry.get("probe_attempts", 0) + 1
+    if probe["synced"]:
+        entry["probe_locks"] = entry.get("probe_locks", 0) + 1
+    entry["lock_rate_pct"] = round(100.0 * entry["probe_locks"] / max(1, entry["probe_attempts"]), 1)
 
     if probe["station_name"]:
         entry["station_name"] = probe["station_name"]
@@ -1172,21 +1197,24 @@ def update_station_from_probe(state, probe, cfg):
             100.0 * hdc.get("sbr_preserved", 0) / hdc["frames_converted"], 1
         )
 
-    for lo, hi in zip(probe["mer_lower_samples"], probe["mer_upper_samples"]):
-        entry["mer_samples"].append(round(0.5 * (lo + hi), 2))
+    probe_mers = [round(0.5 * (lo + hi), 2) for lo, hi in zip(probe["mer_lower_samples"], probe["mer_upper_samples"])]
+    probe_pos_mers = [m for m in probe_mers if m > 0.0]
+    entry["mer_samples"].extend(probe_mers)
     entry["ber_samples"].extend(probe["ber_samples"])
     entry["bitrate_samples"].extend(probe["bitrate_samples"])
     entry["crc_mismatches_total"] += probe["crc_mismatches"]
     entry["commercial_events_total"] += probe["commercial_events"]
 
     # Bound sample histories so JSON stays compact across multi-day runs
-    entry["mer_samples"] = entry["mer_samples"][-120:]
-    entry["ber_samples"] = entry["ber_samples"][-120:]
-    entry["bitrate_samples"] = entry["bitrate_samples"][-120:]
+    entry["mer_samples"] = entry["mer_samples"][-240:]
+    entry["ber_samples"] = entry["ber_samples"][-240:]
+    entry["bitrate_samples"] = entry["bitrate_samples"][-240:]
 
     if entry["mer_samples"]:
         pos_mers = [m for m in entry["mer_samples"] if m > 0.0]
-        entry["mer_avg_db"] = round(statistics.median(pos_mers or entry["mer_samples"]), 2)
+        steady = pos_mers or entry["mer_samples"]
+        entry["mer_avg_db"] = round(statistics.median(steady), 2)
+        entry["mer_min_db"] = round(min(steady), 2)
     if entry["ber_samples"]:
         entry["ber_avg"] = round(statistics.median(entry["ber_samples"]), 6)
     if entry["bitrate_samples"]:
@@ -1194,10 +1222,8 @@ def update_station_from_probe(state, probe, cfg):
 
     for snap in probe["id3_snapshots"]:
         entry["id3_history"].append(snap)
-    entry["id3_history"] = entry["id3_history"][-100:]
+    entry["id3_history"] = entry["id3_history"][-120:]
 
-    probe_mers = [0.5 * (a + b) for a, b in zip(probe["mer_lower_samples"], probe["mer_upper_samples"])]
-    probe_pos_mers = [m for m in probe_mers if m > 0.0]
     entry["observations"].append({
         "time": probe["timestamp"],
         "synced": probe["synced"],
@@ -1206,12 +1232,95 @@ def update_station_from_probe(state, probe, cfg):
         "bitrate_avg_kbps": round(statistics.mean(probe["bitrate_samples"]), 1) if probe["bitrate_samples"] else None,
         "id3_count": len(probe["id3_snapshots"]),
     })
-    entry["observations"] = entry["observations"][-40:]
+    entry["observations"] = entry["observations"][-60:]
 
     classify_station(entry, cfg)
     compute_prelim_score(entry, cfg)
     compute_final_score(entry)
     return entry
+
+
+def record_probe_miss(state, freq_mhz, program, elapsed_sec, cfg):
+    """Records a missed lock on a previously-discovered station so weather dropouts lower lock_rate_pct."""
+    key = station_key(freq_mhz, program)
+    entry = state["stations"].get(key)
+    if not entry:
+        return None
+    entry["probe_attempts"] = entry.get("probe_attempts", 0) + 1
+    entry["probe_locks"] = entry.get("probe_locks", 0)
+    entry["lock_rate_pct"] = round(100.0 * entry["probe_locks"] / max(1, entry["probe_attempts"]), 1)
+    entry["observations"].append({
+        "time": utc_now_iso(),
+        "synced": False,
+        "elapsed_sec": elapsed_sec,
+        "mer_avg_db": None,
+        "bitrate_avg_kbps": None,
+        "id3_count": 0,
+    })
+    entry["observations"] = entry["observations"][-60:]
+    classify_station(entry, cfg)
+    compute_prelim_score(entry, cfg)
+    compute_final_score(entry)
+    return entry
+
+
+def aggregate_pass3_sessions(entry):
+    """Aggregates all Pass 3 listening sessions across cycles/times-of-day into entry['pass3']."""
+    sessions = entry.get("pass3_sessions") or []
+    if not sessions:
+        entry["pass3"] = None
+        return None
+
+    all_songs = []
+    total_elapsed = 0.0
+    total_music = 0.0
+    total_sync_losses = 0
+    total_crc = 0
+    total_comm = 0
+
+    for s in sessions:
+        total_elapsed += float(s.get("elapsed_sec", 0.0))
+        total_sync_losses += int(s.get("sync_losses", 0))
+        total_crc += int(s.get("crc_mismatches", 0))
+        total_comm += int(s.get("commercial_events", 0))
+        for song in s.get("songs", []):
+            all_songs.append(song)
+            total_music += float(song.get("meta_duration_sec") or song.get("total_duration_sec") or 0.0)
+
+    effective_sec = max(total_elapsed, total_music, 1.0)
+    elapsed_hr = effective_sec / 3600.0
+    n_songs = len(all_songs)
+
+    clean_intro_gaps = sum(1 for x in all_songs if x.get("has_clean_intro_gap"))
+    clean_outro_gaps = sum(1 for x in all_songs if x.get("has_clean_outro_gap"))
+    dj_clean_songs = sum(
+        1 for x in all_songs
+        if not x.get("dj_intro_suspected") and not x.get("dj_outro_suspected")
+    )
+    intro_deltas = [x["intro_ms_delta_db"] for x in all_songs if x.get("intro_ms_delta_db") is not None]
+    outro_deltas = [x["outro_ms_delta_db"] for x in all_songs if x.get("outro_ms_delta_db") is not None]
+    has_voice_metrics = any(x.get("intro_ms_delta_db") is not None for x in all_songs)
+
+    agg = {
+        "completed": bool(sessions[-1].get("completed")),
+        "sessions_count": len(sessions),
+        "last_started_local": sessions[-1].get("started_local", ""),
+        "last_finished_local": sessions[-1].get("finished_local", ""),
+        "elapsed_sec": round(total_elapsed, 2),
+        "sync_losses": total_sync_losses,
+        "crc_mismatches": total_crc,
+        "commercial_events": total_comm,
+        "songs_recorded": n_songs,
+        "songs_per_hour": round(n_songs / elapsed_hr, 2),
+        "music_duty_cycle": round(min(1.0, total_music / effective_sec), 3),
+        "clean_intro_gap_pct": round(100.0 * clean_intro_gaps / n_songs, 1) if n_songs else 0.0,
+        "clean_outro_gap_pct": round(100.0 * clean_outro_gaps / n_songs, 1) if n_songs else 0.0,
+        "dj_clean_pct": round(100.0 * dj_clean_songs / n_songs, 1) if (n_songs and (has_voice_metrics or HAS_NUMPY)) else None,
+        "avg_intro_ms_delta_db": round(statistics.mean(intro_deltas), 2) if intro_deltas else None,
+        "avg_outro_ms_delta_db": round(statistics.mean(outro_deltas), 2) if outro_deltas else None,
+    }
+    entry["pass3"] = agg
+    return agg
 
 
 def generate_freq_list(cfg, explicit_freqs=None):
@@ -1227,22 +1336,26 @@ def generate_freq_list(cfg, explicit_freqs=None):
     return freqs
 
 
-def run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
+def run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_num=1):
     freqs = generate_freq_list(cfg, args.freqs)
     max_prog = cfg["band"]["max_program"]
     passes = cfg["passes"]
     scanned = set(state.get("pass1_scanned_freqs", []))
+    freq_probes = state.setdefault("freq_probes", {})
 
-    logger.log(f"=== PASS 1: Full-band HD discovery ({len(freqs)} frequencies, HD1..HD{max_prog + 1}) ===")
+    logger.log(
+        f"=== PASS 1 (cycle {cycle_num}): Full-band HD discovery "
+        f"({len(freqs)} frequencies, HD1..HD{max_prog + 1}) ==="
+    )
     for idx, freq in enumerate(freqs, 1):
         if STOP_REQUESTED:
             logger.log("Stop requested — checkpointing Pass 1 progress.")
             break
         freq_key = f"{freq:.1f}"
-        if args.resume and freq_key in scanned:
+        if freq_key in scanned:
             continue
 
-        logger.log(f"[Pass 1 {idx}/{len(freqs)}] Probing {freq:.1f} MHz HD1...")
+        logger.log(f"[Pass 1 c{cycle_num} {idx}/{len(freqs)}] Probing {freq:.1f} MHz HD1...")
         probe0 = run_nrsc5_probe(
             nrsc5_bin=nrsc5_bin,
             hdc2aac_bin=hdc2aac_bin,
@@ -1262,11 +1375,17 @@ def run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
             logger=logger,
         )
 
+        fp = freq_probes.setdefault(freq_key, {"attempts": 0, "locks": 0, "last_seen_utc": None})
+        fp["attempts"] += 1
+
         if probe0["synced"]:
+            fp["locks"] += 1
+            fp["last_seen_utc"] = probe0["timestamp"]
             e0 = update_station_from_probe(state, probe0, cfg)
             logger.log(
                 f"  -> LOCKED {e0['key']} ({e0['station_name'] or 'unnamed'}) | "
-                f"type={e0['nrsc5_type']} | MER={e0['mer_avg_db']} dB | "
+                f"type={e0['nrsc5_type']} | MER={e0['mer_avg_db']} dB (min {e0['mer_min_db']}) | "
+                f"lock={e0['lock_rate_pct']:.0f}% | "
                 f"{e0['bitrate_avg_kbps']} kbps {e0['audio_profile']} {e0['sample_rate']}Hz {e0['channels']}ch | "
                 f"status={e0['genre_status']} quality_ok={e0['quality_ok']}"
             )
@@ -1309,11 +1428,21 @@ def run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
                     es = update_station_from_probe(state, sub_probe, cfg)
                     logger.log(
                         f"    -> {es['key']} ({es['station_name'] or 'unnamed'}) | "
-                        f"type={es['nrsc5_type']} | {es['bitrate_avg_kbps']} kbps "
-                        f"{es['audio_profile']} {es['sample_rate']}Hz {es['channels']}ch | "
+                        f"type={es['nrsc5_type']} | lock={es['lock_rate_pct']:.0f}% | "
+                        f"{es['bitrate_avg_kbps']} kbps {es['audio_profile']} {es['sample_rate']}Hz {es['channels']}ch | "
                         f"status={es['genre_status']} quality_ok={es['quality_ok']}"
                     )
+                else:
+                    record_probe_miss(state, freq, pnum, sub_probe["elapsed_sec"], cfg)
         else:
+            # If this frequency previously had known HD programs, record missed lock due to weather/fade
+            for pnum in range(max_prog + 1):
+                missed = record_probe_miss(state, freq, pnum, probe0["elapsed_sec"], cfg)
+                if missed and pnum == 0:
+                    logger.log(
+                        f"  -> FADED/MISSED previously known {missed['key']} "
+                        f"(lock_rate now {missed['lock_rate_pct']:.0f}%)"
+                    )
             logger.log(f"  -> No HD lock on {freq:.1f} MHz ({probe0['elapsed_sec']:.1f}s)")
 
         if not STOP_REQUESTED:
@@ -1332,22 +1461,25 @@ def select_pass2_candidates(state):
     return cands
 
 
-def run_pass2(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
+def run_pass2(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_num=1):
     passes = cfg["passes"]
     cands = select_pass2_candidates(state)
     if not cands:
-        logger.log("=== PASS 2: No eligible non-excluded high-quality stations to recheck. ===")
+        logger.log(f"=== PASS 2 (cycle {cycle_num}): No eligible non-excluded high-quality stations to recheck. ===")
         return
 
     delay_min = args.pass2_delay if args.pass2_delay is not None else passes["pass2_delay_min"]
     rounds = args.pass2_rounds if args.pass2_rounds is not None else passes["pass2_rounds"]
 
-    logger.log(f"=== PASS 2: Delayed genre & ID3 recheck ({len(cands)} candidates, {rounds} round(s)) ===")
+    logger.log(
+        f"=== PASS 2 (cycle {cycle_num}): Delayed genre & ID3 recheck "
+        f"({len(cands)} candidates, {rounds} round(s)) ==="
+    )
     for r in range(1, rounds + 1):
         if STOP_REQUESTED:
             break
         if delay_min > 0:
-            logger.log(f"[Pass 2 round {r}/{rounds}] Waiting {delay_min:.1f} min before recheck...")
+            logger.log(f"[Pass 2 c{cycle_num} r{r}/{rounds}] Waiting {delay_min:.1f} min before recheck...")
             rem = delay_min * 60.0
             while rem > 0 and not STOP_REQUESTED:
                 step = min(60.0, rem)
@@ -1362,7 +1494,7 @@ def run_pass2(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
             if STOP_REQUESTED:
                 break
             logger.log(
-                f"[Pass 2 r{r} {idx}/{len(cands)}] Rechecking {entry['key']} "
+                f"[Pass 2 c{cycle_num} r{r} {idx}/{len(cands)}] Rechecking {entry['key']} "
                 f"({entry['station_name'] or 'unnamed'})..."
             )
             probe = run_nrsc5_probe(
@@ -1388,12 +1520,15 @@ def run_pass2(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
                 latest = updated["id3_history"][-1] if updated["id3_history"] else {}
                 logger.log(
                     f"  -> {updated['key']} | score={updated['prelim_score']} | "
+                    f"lock={updated['lock_rate_pct']:.0f}% | "
                     f"unique_clean_tracks={updated['id3_clean_unique_tracks']} | "
                     f"latest='{latest.get('artist', '')} - {latest.get('title', '')}' | "
                     f"status={updated['genre_status']}"
                 )
             else:
-                logger.log(f"  -> Lost/no lock on {entry['key']} during Pass 2")
+                missed = record_probe_miss(state, entry["freq_mhz"], entry["program"], probe["elapsed_sec"], cfg)
+                lr = missed["lock_rate_pct"] if missed else 0.0
+                logger.log(f"  -> Lost/no lock on {entry['key']} during Pass 2 (lock_rate now {lr:.0f}%)")
 
             state["last_updated"] = utc_now_iso()
             save_cb()
@@ -1414,7 +1549,7 @@ def select_pass3_finalists(state, cfg, top_n):
     return cands[:top_n]
 
 
-def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
+def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_num=1):
     passes = cfg["passes"]
     top_n = args.pass3_top_n if args.pass3_top_n is not None else passes["pass3_top_n"]
     dwell_min = args.pass3_dwell_min if args.pass3_dwell_min is not None else passes["pass3_dwell_min"]
@@ -1423,31 +1558,32 @@ def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
 
     finalists = select_pass3_finalists(state, cfg, top_n)
     if not finalists:
-        logger.log("=== PASS 3: No finalists eligible for extended listening. ===")
+        logger.log(f"=== PASS 3 (cycle {cycle_num}): No finalists eligible for extended listening. ===")
         return
 
     logger.log(
-        f"=== PASS 3: Extended listening & DJ overlap audit "
+        f"=== PASS 3 (cycle {cycle_num}): Extended listening & DJ overlap audit "
         f"({len(finalists)} finalists, {dwell_min:.1f} min each, numpy={'yes' if HAS_NUMPY else 'no'}) ==="
     )
 
     for idx, entry in enumerate(finalists, 1):
         if STOP_REQUESTED:
             break
-        if args.resume and entry.get("pass3") and entry["pass3"].get("completed"):
-            logger.log(f"[Pass 3 {idx}/{len(finalists)}] Skipping {entry['key']} (already audited)")
+        if entry.get("pass3_done_cycle", 0) >= cycle_num:
+            logger.log(f"[Pass 3 c{cycle_num} {idx}/{len(finalists)}] Skipping {entry['key']} (already audited this cycle)")
             continue
 
-        rec_dir = os.path.join(args.output_dir, "pass3_audio", entry["key"])
+        rec_dir = os.path.join(args.output_dir, "pass3_audio", f"c{cycle_num}_{entry['key']}")
         if os.path.isdir(rec_dir) and not keep_audio:
             shutil.rmtree(rec_dir, ignore_errors=True)
         os.makedirs(rec_dir, exist_ok=True)
 
         started_local = local_now_str()
         logger.log(
-            f"[Pass 3 {idx}/{len(finalists)}] Listening to {entry['key']} "
+            f"[Pass 3 c{cycle_num} {idx}/{len(finalists)}] Listening to {entry['key']} "
             f"({entry['station_name'] or 'unnamed'}, {entry['nrsc5_type']}, "
-            f"{entry['bitrate_avg_kbps']} kbps) for {dwell_min:.1f} min..."
+            f"{entry['bitrate_avg_kbps']} kbps, lock={entry.get('lock_rate_pct', 100):.0f}%) "
+            f"for {dwell_min:.1f} min..."
         )
 
         probe = run_nrsc5_probe(
@@ -1471,7 +1607,10 @@ def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
             logger=logger,
         )
 
-        update_station_from_probe(state, probe, cfg)
+        if probe["synced"]:
+            update_station_from_probe(state, probe, cfg)
+        else:
+            record_probe_miss(state, entry["freq_mhz"], entry["program"], probe["elapsed_sec"], cfg)
 
         # Analyze all recorded M4A tracks from this dwell
         m4a_files = []
@@ -1497,11 +1636,13 @@ def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
         intro_deltas = [s["intro_ms_delta_db"] for s in song_reports if s["intro_ms_delta_db"] is not None]
         outro_deltas = [s["outro_ms_delta_db"] for s in song_reports if s["outro_ms_delta_db"] is not None]
 
-        p3_summary = {
+        session_report = {
+            "cycle": cycle_num,
             "completed": not STOP_REQUESTED,
             "started_local": started_local,
             "finished_local": local_now_str(),
             "elapsed_sec": probe["elapsed_sec"],
+            "synced": probe["synced"],
             "sync_losses": probe["sync_losses"],
             "crc_mismatches": probe["crc_mismatches"],
             "commercial_events": probe["commercial_events"],
@@ -1515,14 +1656,19 @@ def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb):
             "avg_outro_ms_delta_db": round(statistics.mean(outro_deltas), 2) if outro_deltas else None,
             "songs": song_reports,
         }
-        entry["pass3"] = p3_summary
+        entry.setdefault("pass3_sessions", []).append(session_report)
+        entry["pass3_sessions"] = entry["pass3_sessions"][-20:]
+        if not STOP_REQUESTED:
+            entry["pass3_done_cycle"] = cycle_num
+
+        p3_agg = aggregate_pass3_sessions(entry)
         compute_final_score(entry)
 
-        djc_log = f"{p3_summary['dj_clean_pct']:.0f}%" if p3_summary["dj_clean_pct"] is not None else "n/a"
+        djc_log = f"{p3_agg['dj_clean_pct']:.0f}%" if (p3_agg and p3_agg["dj_clean_pct"] is not None) else "n/a"
         logger.log(
-            f"  -> Pass 3 done for {entry['key']}: {n_songs} songs "
-            f"({p3_summary['songs_per_hour']}/hr, duty={p3_summary['music_duty_cycle']*100:.0f}%), "
-            f"clean_gaps={p3_summary['clean_intro_gap_pct']:.0f}%/{p3_summary['clean_outro_gap_pct']:.0f}%, "
+            f"  -> Pass 3 c{cycle_num} done for {entry['key']} (sessions={p3_agg['sessions_count']}): "
+            f"+{n_songs} songs (agg {p3_agg['songs_per_hour']}/hr, duty={p3_agg['music_duty_cycle']*100:.0f}%), "
+            f"clean_gaps={p3_agg['clean_intro_gap_pct']:.0f}%/{p3_agg['clean_outro_gap_pct']:.0f}%, "
             f"dj_clean={djc_log}, final_score={entry['final_score']}"
         )
 
@@ -1553,13 +1699,14 @@ def render_markdown_report(state):
         "# FM HD Radio Station Discovery Report",
         "",
         f"- **Last updated (UTC):** {state.get('last_updated', '')}",
-        f"- **Frequencies scanned (Pass 1):** {len(state.get('pass1_scanned_freqs', []))}",
+        f"- **Cycles completed:** {state.get('cycles_completed', 0)} (current cycle: {state.get('current_cycle', 1)})",
+        f"- **Frequencies scanned (current Pass 1):** {len(state.get('pass1_scanned_freqs', []))}",
         f"- **Total HD programs discovered:** {len(stations)}",
         "",
         "## Ranked Eligible Stations",
         "",
-        "| Rank | Station | Callsign | NRSC-5 Type | Slogan | Audio | MER | Songs/hr | DJ Clean | Score | Status |",
-        "|---:|---|---|---|---|---|---:|---:|---:|---:|---|",
+        "| Rank | Station | Callsign | NRSC-5 Type | Slogan | Audio | MER (min/med) | Lock% | Songs/hr | DJ Clean | Score | Status |",
+        "|---:|---|---|---|---|---|---:|---:|---:|---:|---:|---|",
     ]
 
     rank = 0
@@ -1569,29 +1716,39 @@ def render_markdown_report(state):
         rank += 1
         p3 = e.get("pass3") or {}
         audio_desc = f"{e.get('bitrate_avg_kbps') or '?'}k {e.get('audio_profile') or '?'} {e.get('sample_rate') or '?'}Hz {e.get('channels') or '?'}ch"
-        mer_str = f"{e['mer_avg_db']:.1f} dB" if e.get("mer_avg_db") is not None else "—"
+        if e.get("mer_avg_db") is not None:
+            mmin = e.get("mer_min_db")
+            mer_str = f"{mmin:.1f}/{e['mer_avg_db']:.1f} dB" if mmin is not None else f"{e['mer_avg_db']:.1f} dB"
+        else:
+            mer_str = "—"
+        lock_str = f"{e.get('lock_rate_pct', 100.0):.0f}% ({e.get('probe_locks', 0)}/{e.get('probe_attempts', 0)})"
         sph = f"{p3['songs_per_hour']:.1f}" if "songs_per_hour" in p3 else "—"
         djc = f"{p3['dj_clean_pct']:.0f}%" if p3.get("dj_clean_pct") is not None else "—"
         lines.append(
             f"| {rank} | `{e['freq_mhz']:.1f} {e['hd_label']}` | {e.get('station_name') or '—'} | "
-            f"{e.get('nrsc5_type') or 'None'} | {(e.get('slogan') or '—')[:36]} | {audio_desc} | "
-            f"{mer_str} | {sph} | {djc} | **{e.get('final_score', 0.0):.1f}** | {e['genre_status']} |"
+            f"{e.get('nrsc5_type') or 'None'} | {(e.get('slogan') or '—')[:32]} | {audio_desc} | "
+            f"{mer_str} | {lock_str} | {sph} | {djc} | **{e.get('final_score', 0.0):.1f}** | {e['genre_status']} |"
         )
 
     if rank == 0:
-        lines.append("| — | *(none eligible yet)* | | | | | | | | | |")
+        lines.append("| — | *(none eligible yet)* | | | | | | | | | | |")
 
     lines.extend([
         "",
         "## All Discovered HD Programs (Full Local Landscape)",
         "",
-        "| Station | Callsign | NRSC-5 Type | Slogan | Bitrate / Format | MER | Sample Tracks Seen | Filter Notes |",
-        "|---|---|---|---|---|---:|---|---|",
+        "| Station | Callsign | NRSC-5 Type | Slogan | Bitrate / Format | MER (min/med) | Lock% | Sample Tracks Seen | Filter Notes |",
+        "|---|---|---|---|---|---:|---:|---|---|",
     ])
 
     for e in sorted(stations, key=lambda x: (x["freq_mhz"], x["program"])):
         audio_desc = f"{e.get('bitrate_avg_kbps') or '?'}k {e.get('audio_profile') or '?'} {e.get('sample_rate') or '?'}Hz {e.get('channels') or '?'}ch"
-        mer_str = f"{e['mer_avg_db']:.1f} dB" if e.get("mer_avg_db") is not None else "—"
+        if e.get("mer_avg_db") is not None:
+            mmin = e.get("mer_min_db")
+            mer_str = f"{mmin:.1f}/{e['mer_avg_db']:.1f} dB" if mmin is not None else f"{e['mer_avg_db']:.1f} dB"
+        else:
+            mer_str = "—"
+        lock_str = f"{e.get('lock_rate_pct', 100.0):.0f}%"
         tracks = []
         seen = set()
         for h in e.get("id3_history", []):
@@ -1605,7 +1762,7 @@ def render_markdown_report(state):
         lines.append(
             f"| `{e['freq_mhz']:.1f} {e['hd_label']}` | {e.get('station_name') or '—'} | "
             f"{e.get('nrsc5_type') or 'None'} | {(e.get('slogan') or '—')[:32]} | {audio_desc} | "
-            f"{mer_str} | {'; '.join(tracks)[:60] or '—'} | {notes} |"
+            f"{mer_str} | {lock_str} | {'; '.join(tracks)[:60] or '—'} | {notes} |"
         )
 
     lines.append("")
@@ -1629,6 +1786,7 @@ def render_stations_conf(state):
     lines = [
         "# Auto-generated candidate station priority list from scripts/discover_stations.py",
         f"# Generated (UTC): {state.get('last_updated', utc_now_iso())}",
+        f"# Cycles completed: {state.get('cycles_completed', 0)}",
         "# Format: <frequency> <program_index> # <Station Name / Metrics>",
         "# Review this file and copy to stations.conf when satisfied.",
         "#",
@@ -1642,6 +1800,8 @@ def render_stations_conf(state):
             extra.append(f"{e['bitrate_avg_kbps']:.0f}k {e.get('audio_profile') or ''}".strip())
         if e.get("mer_avg_db") is not None:
             extra.append(f"MER {e['mer_avg_db']:.1f}dB")
+        if e.get("probe_attempts", 0) >= 2:
+            extra.append(f"lock {e.get('lock_rate_pct', 100):.0f}%")
         if p3.get("songs_per_hour") is not None:
             extra.append(f"{p3['songs_per_hour']:.1f} songs/hr")
         if p3.get("dj_clean_pct") is not None:
@@ -1660,19 +1820,23 @@ def render_stations_conf(state):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Resilient 3-pass FM HD Radio station discovery & quality auditor"
+        description="Resilient multi-cycle 3-pass FM HD Radio station discovery & quality auditor"
     )
     p.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to scanner.conf.json")
     p.add_argument("--output-dir", default=os.path.join(REPO_ROOT, "discovery"),
                    help="Directory for discovery_data.json, discovery.log, discovery_report.md, stations.discovered.conf")
     p.add_argument("--pass", dest="which_pass", choices=["1", "2", "3", "all"], default="all",
-                   help="Which pass(es) to run (default: all)")
+                   help="Which pass(es) to run per cycle (default: all)")
+    p.add_argument("--cycles", type=int, default=None,
+                   help="Number of full Pass 1->2->3 cycles to run across changing weather/time (default from config: 3)")
+    p.add_argument("--cycle-delay-min", type=float, default=None,
+                   help="Minutes to wait between full cycles (default from config: 15)")
     p.add_argument("--resume", action="store_true",
                    help="Resume from existing discovery_data.json in --output-dir")
     p.add_argument("--loop", action="store_true",
-                   help="Continuously re-run discovery cycles overnight/indefinitely")
-    p.add_argument("--loop-interval-hours", type=float, default=12.0,
-                   help="Hours to sleep between --loop cycles (default: 12)")
+                   help="Continuously re-run full Pass 1->2->3 discovery cycles indefinitely")
+    p.add_argument("--loop-interval-hours", type=float, default=None,
+                   help="Optional override for hours to sleep between --loop cycles (overrides --cycle-delay-min)")
 
     p.add_argument("--freqs", nargs="+", type=float, default=None,
                    help="Explicit list of FM frequencies (MHz) to scan instead of full band")
@@ -1685,7 +1849,7 @@ def parse_args():
     p.add_argument("--pass3-top-n", type=int, default=None,
                    help="Override number of Pass 3 finalists")
     p.add_argument("--pass3-dwell-min", type=float, default=None,
-                   help="Override Pass 3 listening duration per finalist (minutes)")
+                   help="Override Pass 3 listening duration per finalist per cycle (minutes)")
     p.add_argument("--pass3-min-song-sec", type=float, default=None,
                    help="Override minimum song length in seconds for Pass 3 recording")
     p.add_argument("--keep-pass3-audio", action="store_true",
@@ -1725,14 +1889,23 @@ def main():
     if os.path.isfile(data_path) and (args.resume or args.which_pass in ("2", "3")):
         with open(data_path, "r", encoding="utf-8") as f:
             state = json.load(f)
-        logger.log(f"Loaded existing state from {data_path} ({len(state.get('stations', {}))} stations)")
+        state.setdefault("current_cycle", 1)
+        state.setdefault("cycles_completed", 0)
+        state.setdefault("freq_probes", {})
+        logger.log(
+            f"Loaded existing state from {data_path} "
+            f"({len(state.get('stations', {}))} stations, cycles_completed={state['cycles_completed']})"
+        )
     else:
         state = {
-            "schema_version": 1,
+            "schema_version": 2,
             "created_utc": utc_now_iso(),
             "last_updated": utc_now_iso(),
             "config_snapshot": cfg,
+            "current_cycle": 1,
+            "cycles_completed": 0,
             "pass1_scanned_freqs": [],
+            "freq_probes": {},
             "stations": {},
         }
 
@@ -1741,38 +1914,74 @@ def main():
         atomic_write_text(report_path, render_markdown_report(state))
         atomic_write_text(conf_out_path, render_stations_conf(state))
 
+    passes = cfg["passes"]
+    if args.cycles is not None:
+        target_cycles = max(1, args.cycles)
+    elif args.which_pass != "all":
+        target_cycles = 1
+    else:
+        target_cycles = max(1, int(passes.get("cycles", 3)))
+
+    if args.loop_interval_hours is not None:
+        cycle_delay_min = args.loop_interval_hours * 60.0
+    elif args.cycle_delay_min is not None:
+        cycle_delay_min = args.cycle_delay_min
+    else:
+        cycle_delay_min = float(passes.get("cycle_delay_min", 15.0))
+
     logger.log(
-        f"Starting station discovery | nrsc5={nrsc5_bin} | hdc2aac={hdc2aac_bin or 'missing'} | "
-        f"numpy={'yes' if HAS_NUMPY else 'no'} | output={args.output_dir}"
+        f"Starting station discovery | cycles={'infinite (--loop)' if args.loop else target_cycles} | "
+        f"cycle_delay={cycle_delay_min:.1f}m | nrsc5={nrsc5_bin} | "
+        f"hdc2aac={hdc2aac_bin or 'missing'} | numpy={'yes' if HAS_NUMPY else 'no'} | output={args.output_dir}"
     )
 
-    cycle = 0
+    cycles_run_this_exec = 0
     while not STOP_REQUESTED:
-        cycle += 1
-        if args.loop:
-            logger.log(f"--- Discovery cycle #{cycle} ---")
-            if cycle > 1:
-                # Reset per-cycle Pass 1/3 completion flags while preserving historical observations
+        if args.resume and cycles_run_this_exec == 0:
+            cycle_num = max(1, state.get("current_cycle", 1))
+            if state.get("cycles_completed", 0) >= cycle_num:
+                cycle_num = state["cycles_completed"] + 1
+                state["current_cycle"] = cycle_num
                 state["pass1_scanned_freqs"] = []
-                for e in state["stations"].values():
-                    if e.get("pass3"):
-                        e["pass3"]["completed"] = False
+        elif cycles_run_this_exec == 0 and not args.resume:
+            cycle_num = state.get("current_cycle", 1)
+        else:
+            cycle_num = state.get("cycles_completed", 0) + 1
+            state["current_cycle"] = cycle_num
+            # Fresh full-band Pass 1 sweep each new cycle to catch overnight weather/propagation shifts
+            state["pass1_scanned_freqs"] = []
+
+        if not args.loop and state.get("cycles_completed", 0) >= target_cycles:
+            logger.log(f"Target cycles ({target_cycles}) already completed. Nothing more to do.")
+            break
+
+        cycles_run_this_exec += 1
+        logger.log(
+            f"================ DISCOVERY CYCLE #{cycle_num}"
+            f"{'' if args.loop else f' / {target_cycles}'} ================"
+        )
 
         if args.which_pass in ("1", "all"):
-            run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all)
+            run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all, cycle_num=cycle_num)
         if not STOP_REQUESTED and args.which_pass in ("2", "all"):
-            run_pass2(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all)
+            run_pass2(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all, cycle_num=cycle_num)
         if not STOP_REQUESTED and args.which_pass in ("3", "all"):
-            run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all)
+            run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all, cycle_num=cycle_num)
 
+        if not STOP_REQUESTED:
+            state["cycles_completed"] = max(state.get("cycles_completed", 0), cycle_num)
+
+        state["last_updated"] = utc_now_iso()
         save_all()
-        logger.log(f"Saved report -> {report_path}")
-        logger.log(f"Saved candidate stations.conf -> {conf_out_path}")
+        logger.log(f"Cycle #{cycle_num} saved -> {report_path} & {conf_out_path}")
 
-        if not args.loop or STOP_REQUESTED:
+        if STOP_REQUESTED:
             break
-        logger.log(f"Sleeping {args.loop_interval_hours:.1f}h before next discovery cycle...")
-        _interruptible_sleep(args.loop_interval_hours * 3600.0)
+        if not args.loop and state["cycles_completed"] >= target_cycles:
+            break
+        if cycle_delay_min > 0:
+            logger.log(f"Waiting {cycle_delay_min:.1f} min before starting Cycle #{cycle_num + 1} (fresh Pass 1 sweep)...")
+            _interruptible_sleep(cycle_delay_min * 60.0)
 
 
 if __name__ == "__main__":

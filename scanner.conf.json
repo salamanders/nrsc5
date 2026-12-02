@@ -8,6 +8,7 @@
   "filters": {
     "min_mer_db": 10.0,
     "min_bitrate_kbps": 28.0,
+    "min_lock_rate_pct": 50.0,
     "require_stereo": true,
     "preferred_nrsc5_types": [
       "Classic Rock",
@@ -95,17 +96,19 @@
     ]
   },
   "passes": {
+    "cycles": 3,
+    "cycle_delay_min": 15.0,
     "usb_settle_sec": 0.6,
     "usb_retry_max": 3,
     "usb_retry_backoff_sec": 15.0,
-    "pass1_sync_timeout_sec": 5.0,
-    "pass1_dwell_sec": 12.0,
-    "pass1_subprogram_dwell_sec": 8.0,
+    "pass1_sync_timeout_sec": 7.0,
+    "pass1_dwell_sec": 15.0,
+    "pass1_subprogram_dwell_sec": 10.0,
     "pass2_delay_min": 10.0,
     "pass2_rounds": 1,
     "pass2_dwell_sec": 16.0,
     "pass3_top_n": 6,
-    "pass3_dwell_min": 30.0,
+    "pass3_dwell_min": 20.0,
     "pass3_min_song_sec": 90.0,
     "pass3_keep_audio": false
   }
