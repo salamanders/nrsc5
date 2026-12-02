@@ -48,7 +48,7 @@ static int do_auto_gain(nrsc5_t *st)
         int gain = gain_list[mid];
 
         if (set_tuner_gain(st, gain) != 0)
-            continue;
+            goto error;
 
         if (st->rtltcp)
         {
@@ -152,6 +152,7 @@ static void *worker_thread(void *arg)
                 if (st->auto_gain && st->gain < 0 && do_auto_gain(st) != 0)
                 {
                     st->stopped = 1;
+                    nrsc5_report_lost_device(st);
                     continue;
                 }
             }
@@ -174,13 +175,17 @@ static void *worker_thread(void *arg)
             }
             else if (st->rtltcp)
             {
-                err = rtltcp_read(st->rtltcp, st->samples_buf, sizeof(st->samples_buf));
-                if (err >= 0)
+                int n = rtltcp_read(st->rtltcp, st->samples_buf, sizeof(st->samples_buf));
+                if (n > 0)
                 {
                     // a short read is possible when EOF and may not be aligned
-                    input_push_cu8(&st->input, st->samples_buf, err & ~3);
-                    if (err == sizeof(st->samples_buf))
-                        err = 0;
+                    input_push_cu8(&st->input, st->samples_buf, n & ~3);
+                    if (n < (int)sizeof(st->samples_buf))
+                        err = 1;
+                }
+                else
+                {
+                    err = 1;
                 }
             }
             else if (st->iq_file)
@@ -892,7 +897,7 @@ void nrsc5_report_audio_service(nrsc5_t *st, unsigned int program, unsigned int 
 void nrsc5_report_sig(nrsc5_t *st, sig_service_t *services)
 {
     nrsc5_sig_service_t *service = NULL;
-    nrsc5_event_t evt;
+    nrsc5_event_t evt = { 0 };
 
     evt.event = NRSC5_EVENT_SIG;
 

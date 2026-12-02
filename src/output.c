@@ -60,7 +60,7 @@ void output_push(output_t *st, const packet_ref_t* ref)
         pkt->flags |= ref->flags;
         pkt->shape = PACKET_FULL;
 
-        if (is_crc_ok(pkt))
+        if (is_crc_ok(pkt) && pkt->size <= MAX_PDU_LEN && ref->size <= MAX_PDU_LEN - pkt->size)
         {
             memcpy(pkt->data + pkt->size, ref->data, ref->size);
             pkt->size += ref->size;
@@ -78,7 +78,7 @@ void output_push(output_t *st, const packet_ref_t* ref)
         pkt->flags = ref->flags;
         pkt->shape = ref->shape;
 
-        if (is_crc_ok(pkt))
+        if (is_crc_ok(pkt) && ref->size <= MAX_PDU_LEN)
         {
             memcpy(pkt->data, ref->data, ref->size);
             pkt->size = ref->size;
@@ -293,7 +293,7 @@ static uint8_t* memchr_enc(const int enc, uint8_t *buf, const unsigned int len)
     }
     else if (enc == 1)
     {
-        for (unsigned int i = 0; i < len - 1; i += 2)
+        for (unsigned int i = 0; i + 1 < len; i += 2)
         {
             if (buf[i] == 0 && buf[i + 1] == 0)
             {
@@ -348,7 +348,7 @@ static void output_id3(output_t *st, unsigned int program, uint8_t *buf, unsigne
         uint8_t *tag = buf + off;
         uint8_t *data = tag + 10;
         unsigned int frame_len = ((unsigned int)tag[4] << 24) | (tag[5] << 16) | (tag[6] << 8) | tag[7];
-        if (off + 10 + frame_len > id3_len)
+        if (frame_len > id3_len - off - 10)
             break;
 
         if (memcmp(tag, "TIT2", 4) == 0)
@@ -511,15 +511,18 @@ static void output_id3(output_t *st, unsigned int program, uint8_t *buf, unsigne
                     log_warn("unhandled XHDR param (frame_len %d, param %d, extlen %d)", frame_len, xhdr_param, extlen);
             }
         }
-        else
+        else if (frame_len > 0)
         {
             unsigned int i;
             char *hex = malloc(3 * frame_len + 1);
-            for (i = 0; i < frame_len; i++)
-                sprintf(hex + (3 * i), "%02X ", buf[off + 10 + i]);
-            hex[3 * i - 1] = 0;
-            log_debug("%c%c%c%c tag: %s", buf[off], buf[off+1], buf[off+2], buf[off+3], hex);
-            free(hex);
+            if (hex)
+            {
+                for (i = 0; i < frame_len; i++)
+                    sprintf(hex + (3 * i), "%02X ", buf[off + 10 + i]);
+                hex[3 * i - 1] = 0;
+                log_debug("%c%c%c%c tag: %s", buf[off], buf[off+1], buf[off+2], buf[off+3], hex);
+                free(hex);
+            }
         }
 
         off += 10 + frame_len;
@@ -907,17 +910,25 @@ static void process_port(output_t *st, uint16_t port_id, uint16_t seq, uint8_t *
             }
         }
 
+        if (seq >= MAX_LOT_FRAGMENTS)
+        {
+            log_warn("LOT fragment seq out of range (%u >= %u)", seq, MAX_LOT_FRAGMENTS);
+            break;
+        }
+
         int is_duplicate = 1;
         if (!file->fragments[seq])
         {
-            new_data = 1;
-            is_duplicate = 0;
-            uint8_t *fragment = calloc(LOT_FRAGMENT_SIZE, 1);
             if (len > LOT_FRAGMENT_SIZE)
             {
                 log_warn("fragment too large (%d)", len);
                 break;
             }
+            new_data = 1;
+            is_duplicate = 0;
+            uint8_t *fragment = calloc(LOT_FRAGMENT_SIZE, 1);
+            if (!fragment)
+                break;
             memcpy(fragment, buf, len);
             file->fragments[seq] = fragment;
             file->bytes_so_far += len;
@@ -925,11 +936,13 @@ static void process_port(output_t *st, uint16_t port_id, uint16_t seq, uint8_t *
         nrsc5_report_lot_fragment(st->radio, file->lot, seq, repeat, is_duplicate, len, file->bytes_so_far, buf,
                                   component->service_ext, component->component_ext);
 
-        if (new_data && file->size)
+        if (new_data && file->size > 0 && file->size <= MAX_FILE_BYTES)
         {
             int complete = 1;
-            int num_fragments = (file->size + LOT_FRAGMENT_SIZE - 1) / LOT_FRAGMENT_SIZE;
-            for (int i = 0; i < num_fragments; i++)
+            unsigned int num_fragments = (file->size + LOT_FRAGMENT_SIZE - 1) / LOT_FRAGMENT_SIZE;
+            if (num_fragments > MAX_LOT_FRAGMENTS)
+                break;
+            for (unsigned int i = 0; i < num_fragments; i++)
             {
                 if (file->fragments[i] == NULL)
                 {
@@ -940,12 +953,15 @@ static void process_port(output_t *st, uint16_t port_id, uint16_t seq, uint8_t *
             if (complete)
             {
                 uint8_t *data = malloc(num_fragments * LOT_FRAGMENT_SIZE);
-                for (int i = 0; i < num_fragments; i++)
-                    memcpy(data + i * LOT_FRAGMENT_SIZE, file->fragments[i], LOT_FRAGMENT_SIZE);
-                nrsc5_report_lot(st->radio, NRSC5_EVENT_LOT, file->lot, file->size, file->mime,
-                                 file->name, data, &file->expiry_utc,
-                                 component->service_ext, component->component_ext);
-                free(data);
+                if (data)
+                {
+                    for (unsigned int i = 0; i < num_fragments; i++)
+                        memcpy(data + i * LOT_FRAGMENT_SIZE, file->fragments[i], LOT_FRAGMENT_SIZE);
+                    nrsc5_report_lot(st->radio, NRSC5_EVENT_LOT, file->lot, file->size, file->mime,
+                                     file->name, data, &file->expiry_utc,
+                                     component->service_ext, component->component_ext);
+                    free(data);
+                }
             }
         }
         break;
@@ -958,6 +974,9 @@ static void process_port(output_t *st, uint16_t port_id, uint16_t seq, uint8_t *
 
 void output_aas_push(output_t *st, uint8_t *buf, unsigned int len)
 {
+    if (len < 4)
+        return;
+
     uint16_t port = buf[0] | (buf[1] << 8);
     uint16_t seq = buf[2] | (buf[3] << 8);
     if (port == 0x5100 || (port >= 0x5201 && port <= 0x5207))
