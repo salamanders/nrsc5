@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <dirent.h>
+#include <signal.h>
 
 #include "recorder.h"
 #include "hdc2aac_remux.h"
@@ -79,9 +80,16 @@ struct song_recorder {
 
     int has_seen_first_transition;
     int record_initial;
+    char initial_skipped_title[256];
+    char initial_skipped_artist[256];
 
     /* Active tracks linked list */
     active_track_t *tracks;
+
+    /* Background remux worker tracking (joined on recorder_destroy) */
+    pthread_mutex_t worker_mutex;
+    pthread_cond_t worker_cond;
+    int active_workers;
 
     /* Recent LOT image cache */
     lot_cache_entry_t lot_cache[LOT_CACHE_SIZE];
@@ -97,7 +105,7 @@ struct song_recorder {
 
 static int mkdir_p(const char *path)
 {
-    char tmp[MAX_PATH_LEN];
+    char tmp[MAX_PATH_LEN * 2];
     char *p = NULL;
     size_t len;
 
@@ -298,7 +306,7 @@ static int mp4_patch_explicit_heaac(const char *path)
     FILE *in = NULL;
     FILE *out = NULL;
     uint8_t *moov = NULL;
-    char tmp_path[MAX_PATH_LEN * 4 + 16];
+    char tmp_path[MAX_PATH_LEN * 4 + 64];
     int ret = 0;
 
     in = fopen(path, "rb");
@@ -487,6 +495,7 @@ static int mp4_patch_explicit_heaac(const char *path)
 
     if (fclose(out) != 0) {
         out = NULL;
+        unlink(tmp_path);
         ret = -1;
         goto done;
     }
@@ -517,10 +526,12 @@ done:
 /* Background Worker for Non-Blocking Remuxing                       */
 
 typedef struct {
+    song_recorder_t *rec; /* non-NULL only for async threads tracked by active_workers */
     char input_aac_path[MAX_PATH_LEN * 2];
     char tmp_art_path[MAX_PATH_LEN * 4];
     int has_art;
     int has_sbr;
+    char tmp_mux_path[MAX_PATH_LEN * 4 + 32];
     char final_audio_path[MAX_PATH_LEN * 4];
     char title[256];
     char artist[256];
@@ -535,22 +546,19 @@ typedef struct {
     unsigned long packets_postroll;
 } remux_job_t;
 
-static void *remux_worker_thread(void *arg)
+static int run_ffmpeg_remux(const remux_job_t *job, int with_art, const char *out_path)
 {
-    remux_job_t *job = (remux_job_t *)arg;
-    if (!job) return NULL;
-
     char meta_title[512], meta_artist[512], meta_album[512];
-    char meta_comment[256], meta_off_front[64], meta_off_end[64];
+    char meta_comment[256];
     char *argv[48];
     int argc = 0;
 
     argv[argc++] = "ffmpeg";
     argv[argc++] = "-y";
     argv[argc++] = "-v"; argv[argc++] = "error";
-    argv[argc++] = "-i"; argv[argc++] = job->input_aac_path;
-    if (job->has_art) {
-        argv[argc++] = "-i"; argv[argc++] = job->tmp_art_path;
+    argv[argc++] = "-i"; argv[argc++] = (char *)job->input_aac_path;
+    if (with_art) {
+        argv[argc++] = "-i"; argv[argc++] = (char *)job->tmp_art_path;
         argv[argc++] = "-map"; argv[argc++] = "0:a";
         argv[argc++] = "-map"; argv[argc++] = "1:v";
         argv[argc++] = "-c:a"; argv[argc++] = "copy";
@@ -579,46 +587,60 @@ static void *remux_worker_thread(void *arg)
              job->meta_duration_sec, job->duration_sec);
     argv[argc++] = "-metadata"; argv[argc++] = meta_comment;
 
-    snprintf(meta_off_front, sizeof(meta_off_front), "nrsc5_offset_front=%.3f", job->offset_front_sec);
-    argv[argc++] = "-metadata"; argv[argc++] = meta_off_front;
-
-    snprintf(meta_off_end, sizeof(meta_off_end), "nrsc5_offset_end=%.3f", job->offset_end_sec);
-    argv[argc++] = "-metadata"; argv[argc++] = meta_off_end;
-
-    argv[argc++] = job->final_audio_path;
+    argv[argc++] = (char *)out_path;
     argv[argc] = NULL;
 
-    /* Losslessly remux to M4A without blocking the main SDR loop */
-    int remux_ok = 0;
     pid_t pid = fork();
     if (pid == 0) {
         execvp("ffmpeg", argv);
         _exit(127);
-    } else if (pid > 0) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-            remux_ok = 1;
-        }
+    }
+    if (pid < 0)
+        return 0;
+
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+
+    return (w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void *remux_worker_thread(void *arg)
+{
+    remux_job_t *job = (remux_job_t *)arg;
+    if (!job) return NULL;
+
+    /* Remux into hidden temp M4A first so watchers never see partial or unpatched files */
+    int embedded_art = job->has_art;
+    int remux_ok = run_ffmpeg_remux(job, embedded_art, job->tmp_mux_path);
+
+    struct stat st;
+    int is_valid = (remux_ok && stat(job->tmp_mux_path, &st) == 0 && st.st_size > 1024);
+
+    /* If cover art caused ffmpeg to fail, retry audio-only rather than losing the song */
+    if (!is_valid && embedded_art) {
+        unlink(job->tmp_mux_path);
+        log_warn("[RECORDER] ffmpeg remux with cover art failed for \"%s\"; retrying audio-only", job->title);
+        embedded_art = 0;
+        remux_ok = run_ffmpeg_remux(job, 0, job->tmp_mux_path);
+        is_valid = (remux_ok && stat(job->tmp_mux_path, &st) == 0 && st.st_size > 1024);
     }
 
-    /* Verify size and auto-unlink on failure or broken stub */
-    struct stat st;
-    int is_valid = (remux_ok && stat(job->final_audio_path, &st) == 0 && st.st_size > 1024);
-
     if (!is_valid) {
-        unlink(job->final_audio_path);
+        unlink(job->tmp_mux_path);
         log_error("[RECORDER] Failed to finalize \"%s\": ffmpeg remux error or empty output (unlinked)", job->title);
     } else {
         int explicit_heaac = 0;
         if (job->has_sbr) {
-            explicit_heaac = (mp4_patch_explicit_heaac(job->final_audio_path) == 1);
+            explicit_heaac = (mp4_patch_explicit_heaac(job->tmp_mux_path) == 1);
             if (!explicit_heaac) {
                 log_warn("[RECORDER] Could not patch explicit HE-AAC signaling on \"%s\" (keeping implicit SBR)", job->title);
             }
         }
 
-        /* Write companion info text file alongside the M4A */
+        /* Write companion info text file before atomically publishing the final M4A */
         char txt_path[MAX_PATH_LEN * 4];
         strncpy(txt_path, job->final_audio_path, sizeof(txt_path) - 1);
         txt_path[sizeof(txt_path) - 1] = '\0';
@@ -644,18 +666,25 @@ static void *remux_worker_thread(void *arg)
             fclose(txt_fp);
         }
 
-        unsigned int mins = (unsigned int)(job->duration_sec / 60);
-        unsigned int secs = (unsigned int)(job->duration_sec) % 60;
-        log_info("[RECORDER] Saved: \"%s\" by \"%s\"%s%s%s (%u:%02u, %lu packets%s%s, offsets: front=%.2fs, end=%.2fs) -> %s",
-                 job->title, job->artist,
-                 job->album[0] ? " (Album: \"" : "",
-                 job->album[0] ? job->album : "",
-                 job->album[0] ? "\")" : "",
-                 mins, secs, job->packets,
-                 explicit_heaac ? ", HE-AAC explicit" : (job->has_sbr ? ", HE-AAC implicit" : ""),
-                 job->has_art ? ", embedded art" : "",
-                 job->offset_front_sec, job->offset_end_sec,
-                 job->final_audio_path);
+        if (rename(job->tmp_mux_path, job->final_audio_path) != 0) {
+            log_error("[RECORDER] Failed to publish \"%s\" -> %s: %s",
+                      job->title, job->final_audio_path, strerror(errno));
+            unlink(job->tmp_mux_path);
+            unlink(txt_path);
+        } else {
+            unsigned int mins = (unsigned int)(job->duration_sec / 60);
+            unsigned int secs = (unsigned int)(job->duration_sec) % 60;
+            log_info("[RECORDER] Saved: \"%s\" by \"%s\"%s%s%s (%u:%02u, %lu packets%s%s, offsets: front=%.2fs, end=%.2fs) -> %s",
+                     job->title, job->artist,
+                     job->album[0] ? " (Album: \"" : "",
+                     job->album[0] ? job->album : "",
+                     job->album[0] ? "\")" : "",
+                     mins, secs, job->packets,
+                     explicit_heaac ? ", HE-AAC explicit" : (job->has_sbr ? ", HE-AAC implicit" : ""),
+                     embedded_art ? ", embedded art" : "",
+                     job->offset_front_sec, job->offset_end_sec,
+                     job->final_audio_path);
+        }
     }
 
     /* Clean up temporary staging files */
@@ -664,7 +693,17 @@ static void *remux_worker_thread(void *arg)
     }
     unlink(job->input_aac_path);
 
+    song_recorder_t *rec = job->rec;
     free(job);
+
+    if (rec) {
+        pthread_mutex_lock(&rec->worker_mutex);
+        rec->active_workers--;
+        if (rec->active_workers <= 0) {
+            pthread_cond_broadcast(&rec->worker_cond);
+        }
+        pthread_mutex_unlock(&rec->worker_mutex);
+    }
     return NULL;
 }
 
@@ -690,7 +729,7 @@ static void finalize_track(song_recorder_t *rec, active_track_t *track, int sync
                               track->artist[0] != '\0' &&
                               strcmp(track->title, "Unknown") != 0);
 
-    if (total_packets >= rec->min_song_packets && has_valid_metadata) {
+    if (track->packets_body >= rec->min_song_packets && has_valid_metadata) {
         char artist_dir[MAX_PATH_LEN * 2];
         char final_audio[MAX_PATH_LEN * 4];
         char clean_artist[256];
@@ -713,9 +752,12 @@ static void finalize_track(song_recorder_t *rec, active_track_t *track, int sync
                      artist_dir, (int)getpid(), (unsigned long)time(NULL), ++g_song_seq, track->art_ext);
             FILE *art_fp = fopen(tmp_art_path, "wb");
             if (art_fp) {
-                fwrite(track->art_data, 1, track->art_size, art_fp);
-                fclose(art_fp);
-                has_art = 1;
+                if (fwrite(track->art_data, 1, track->art_size, art_fp) == track->art_size &&
+                    fclose(art_fp) == 0) {
+                    has_art = 1;
+                } else {
+                    unlink(tmp_art_path);
+                }
             }
         }
 
@@ -730,6 +772,8 @@ static void finalize_track(song_recorder_t *rec, active_track_t *track, int sync
         remux_job_t *job = calloc(1, sizeof(*job));
         if (job) {
             snprintf(job->input_aac_path, sizeof(job->input_aac_path), "%s", staging_aac);
+            snprintf(job->tmp_mux_path, sizeof(job->tmp_mux_path), "%s/.tmp_mux_%d_%lu_%lu.m4a",
+                     artist_dir, (int)getpid(), (unsigned long)time(NULL), ++g_song_seq);
             snprintf(job->final_audio_path, sizeof(job->final_audio_path), "%s", final_audio);
             job->has_art = has_art;
             job->has_sbr = track->has_sbr;
@@ -749,15 +793,25 @@ static void finalize_track(song_recorder_t *rec, active_track_t *track, int sync
             job->packets_postroll = track->packets_postroll;
 
             if (synchronous) {
+                job->rec = NULL;
                 remux_worker_thread(job);
             } else {
-                /* Launch detached background packaging worker */
+                /* Launch tracked detached background packaging worker */
                 pthread_t tid;
                 pthread_attr_t attr;
                 pthread_attr_init(&attr);
                 pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
+                job->rec = rec;
+                pthread_mutex_lock(&rec->worker_mutex);
+                rec->active_workers++;
+                pthread_mutex_unlock(&rec->worker_mutex);
+
                 if (pthread_create(&tid, &attr, remux_worker_thread, job) != 0) {
+                    pthread_mutex_lock(&rec->worker_mutex);
+                    rec->active_workers--;
+                    pthread_mutex_unlock(&rec->worker_mutex);
+                    job->rec = NULL;
                     log_error("[RECORDER] Failed to spawn background remux thread for \"%s\", executing synchronously", track->title);
                     remux_worker_thread(job);
                 }
@@ -771,8 +825,8 @@ static void finalize_track(song_recorder_t *rec, active_track_t *track, int sync
         }
     } else {
         unlink(track->tmp_path);
-        log_info("[RECORDER] Discarded non-song/interstitial: \"%s - %s\" (%.1fs < %lus)",
-                 track->artist, track->title, duration_sec,
+        log_info("[RECORDER] Discarded non-song/interstitial: \"%s - %s\" (body %.1fs < %lus)",
+                 track->artist, track->title, meta_duration_sec,
                  (unsigned long)(rec->min_song_packets * 0.0464399));
         rec->total_interstitials_discarded++;
     }
@@ -786,16 +840,22 @@ static void finalize_track(song_recorder_t *rec, active_track_t *track, int sync
 
 static void start_new_song(song_recorder_t *rec, const char *title, const char *artist, const char *album, int xhdr_lot)
 {
-    /* If an active non-postroll track is running, transition it to post-roll */
-    active_track_t *cur = get_primary_track(rec);
-    if (cur) {
+    /* If an active non-postroll track is running, transition it to post-roll or finalize & unlink immediately */
+    active_track_t **cur_ptr = &rec->tracks;
+    while (*cur_ptr && (*cur_ptr)->is_postroll) {
+        cur_ptr = &(*cur_ptr)->next;
+    }
+    if (*cur_ptr) {
+        active_track_t *cur = *cur_ptr;
         if (rec->postroll_sec > 0.0) {
             cur->is_postroll = 1;
             cur->postroll_frames_remaining = (size_t)(rec->postroll_sec * 21.533 + 0.5);
             log_info("[RECORDER] Track \"%s\" entered post-roll (%.2fs, %zu frames)",
                      cur->title, rec->postroll_sec, cur->postroll_frames_remaining);
         } else {
+            *cur_ptr = cur->next;
             finalize_track(rec, cur, 0);
+            free(cur);
         }
     }
 
@@ -865,6 +925,53 @@ static void start_new_song(song_recorder_t *rec, const char *title, const char *
              new_track->xhdr_lot);
 }
 
+static int is_orphan_temp_file(const char *name)
+{
+    const char *p = NULL;
+    if (strncmp(name, ".tmp_rec_", 9) == 0) p = name + 9;
+    else if (strncmp(name, ".tmp_art_", 9) == 0) p = name + 9;
+    else if (strncmp(name, ".tmp_mux_", 9) == 0) p = name + 9;
+    else if (strncmp(name, ".staging_", 9) == 0) p = name + 9;
+    else if (strncmp(name, ".tmp_", 5) == 0) p = name + 5;
+    else return 0;
+
+    char *end = NULL;
+    long pid = strtol(p, &end, 10);
+    if (end != p && *end == '_' && pid > 0) {
+        if (kill((pid_t)pid, 0) == 0 || errno == EPERM) {
+            /* Owning process is still alive (e.g., sibling HD1/HD2 recorder) */
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void attach_cached_lot_art(song_recorder_t *rec, active_track_t *track, int xhdr_lot)
+{
+    if (!rec || !track || xhdr_lot < 0)
+        return;
+
+    if (track->xhdr_lot < 0 || (!track->art_data && track->xhdr_lot != xhdr_lot)) {
+        track->xhdr_lot = xhdr_lot;
+        if (!track->art_data) {
+            for (int i = 0; i < LOT_CACHE_SIZE; i++) {
+                if (rec->lot_cache[i].data && (int)rec->lot_cache[i].lot_id == xhdr_lot) {
+                    track->art_data = malloc(rec->lot_cache[i].size);
+                    if (track->art_data) {
+                        memcpy(track->art_data, rec->lot_cache[i].data, rec->lot_cache[i].size);
+                        track->art_size = rec->lot_cache[i].size;
+                        strncpy(track->art_ext, rec->lot_cache[i].ext, sizeof(track->art_ext) - 1);
+                        track->art_ext[sizeof(track->art_ext) - 1] = '\0';
+                        log_info("[RECORDER] Matched cached cover art for \"%s\" (LOT %u, %zu bytes %s)",
+                                 track->title, (unsigned int)xhdr_lot, track->art_size, track->art_ext);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Public API                                                         */
 
@@ -878,6 +985,9 @@ song_recorder_t *recorder_create(const char *base_dir, double split_delay_sec, u
 
     song_recorder_t *rec = calloc(1, sizeof(*rec));
     if (!rec) return NULL;
+
+    pthread_mutex_init(&rec->worker_mutex, NULL);
+    pthread_cond_init(&rec->worker_cond, NULL);
 
     strncpy(rec->base_dir, base_dir, sizeof(rec->base_dir) - 1);
     rec->split_delay_sec = split_delay_sec;
@@ -920,12 +1030,12 @@ song_recorder_t *recorder_create(const char *base_dir, double split_delay_sec, u
 
     mkdir_p(rec->base_dir);
 
-    /* Clean up any dangling temporary or staging files from prior unclean shutdowns */
+    /* Clean up dangling temp/staging files from dead prior processes (skip live sibling PIDs) */
     DIR *d = opendir(rec->base_dir);
     if (d) {
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
-            if (strncmp(de->d_name, ".tmp_", 5) == 0 || strncmp(de->d_name, ".staging_", 9) == 0) {
+            if (is_orphan_temp_file(de->d_name)) {
                 char orphan[MAX_PATH_LEN * 2];
                 snprintf(orphan, sizeof(orphan), "%s/%s", rec->base_dir, de->d_name);
                 unlink(orphan);
@@ -936,6 +1046,8 @@ song_recorder_t *recorder_create(const char *base_dir, double split_delay_sec, u
 
     rec->remuxer = hdc2aac_remuxer_create();
     if (!rec->remuxer) {
+        pthread_cond_destroy(&rec->worker_cond);
+        pthread_mutex_destroy(&rec->worker_mutex);
         if (rec->preroll) free(rec->preroll);
         free(rec);
         return NULL;
@@ -956,7 +1068,8 @@ void recorder_destroy(song_recorder_t *rec, int clean_shutdown)
     while (t) {
         active_track_t *next = t->next;
         if (t->tmp_fp) {
-            if (clean_shutdown) {
+            /* Always finalize tracks already in post-roll (song body completed before shutdown) */
+            if (clean_shutdown || t->is_postroll) {
                 finalize_track(rec, t, 1);
             } else {
                 fclose(t->tmp_fp);
@@ -970,6 +1083,16 @@ void recorder_destroy(song_recorder_t *rec, int clean_shutdown)
         t = next;
     }
     rec->tracks = NULL;
+
+    /* Wait for any background ffmpeg remux workers to finish before exiting */
+    pthread_mutex_lock(&rec->worker_mutex);
+    while (rec->active_workers > 0) {
+        pthread_cond_wait(&rec->worker_cond, &rec->worker_mutex);
+    }
+    pthread_mutex_unlock(&rec->worker_mutex);
+
+    pthread_cond_destroy(&rec->worker_cond);
+    pthread_mutex_destroy(&rec->worker_mutex);
 
     if (rec->preroll) {
         free(rec->preroll);
@@ -989,6 +1112,28 @@ void recorder_destroy(song_recorder_t *rec, int clean_shutdown)
              rec->total_songs_saved, rec->total_interstitials_discarded);
 
     free(rec);
+}
+
+void recorder_on_lost_sync(song_recorder_t *rec)
+{
+    if (!rec) return;
+
+    /* Flush stale pre-roll audio so post-dropout tracks never splice old audio */
+    rec->preroll_head = 0;
+    rec->preroll_count = 0;
+
+    /* Finalize any tracks already in post-roll immediately */
+    active_track_t **curr_ptr = &rec->tracks;
+    while (*curr_ptr) {
+        active_track_t *track = *curr_ptr;
+        if (track->is_postroll) {
+            finalize_track(rec, track, 0);
+            *curr_ptr = track->next;
+            free(track);
+            continue;
+        }
+        curr_ptr = &(*curr_ptr)->next;
+    }
 }
 
 void recorder_on_hdc(song_recorder_t *rec, unsigned int program, const uint8_t *data, size_t len, uint32_t flags)
@@ -1059,10 +1204,18 @@ void recorder_on_id3(song_recorder_t *rec, unsigned int program, const char *tit
 
     active_track_t *cur = get_primary_track(rec);
 
+    /* Ignore empty / XHDR-only / COMR-only ID3 events without splitting the active song */
+    if (new_title[0] == '\0' && new_artist[0] == '\0') {
+        if (cur && xhdr_lot >= 0) {
+            attach_cached_lot_art(rec, cur, xhdr_lot);
+        }
+        return;
+    }
+
     /* Ignore identical repeated ID3 tags, but update album / LOT ID if newly provided */
     if (rec->has_seen_first_transition && cur &&
-        strcmp(cur->title, new_title) == 0 &&
-        strcmp(cur->artist, new_artist) == 0) {
+        strncmp(cur->title, new_title, sizeof(cur->title) - 1) == 0 &&
+        strncmp(cur->artist, new_artist, sizeof(cur->artist) - 1) == 0) {
 
         if (cur->album[0] == '\0' && new_album[0] != '\0') {
             strncpy(cur->album, new_album, sizeof(cur->album) - 1);
@@ -1070,26 +1223,7 @@ void recorder_on_id3(song_recorder_t *rec, unsigned int program, const char *tit
             log_info("[RECORDER] Updated album for \"%s\": \"%s\"", cur->title, cur->album);
         }
 
-        if (cur->xhdr_lot < 0 && xhdr_lot >= 0) {
-            cur->xhdr_lot = xhdr_lot;
-            /* Check if art is already in cache */
-            if (!cur->art_data) {
-                for (int i = 0; i < LOT_CACHE_SIZE; i++) {
-                    if (rec->lot_cache[i].data && (int)rec->lot_cache[i].lot_id == xhdr_lot) {
-                        cur->art_data = malloc(rec->lot_cache[i].size);
-                        if (cur->art_data) {
-                            memcpy(cur->art_data, rec->lot_cache[i].data, rec->lot_cache[i].size);
-                            cur->art_size = rec->lot_cache[i].size;
-                            strncpy(cur->art_ext, rec->lot_cache[i].ext, sizeof(cur->art_ext) - 1);
-                            cur->art_ext[sizeof(cur->art_ext) - 1] = '\0';
-                            log_info("[RECORDER] Matched cached cover art for \"%s\" (LOT %u, %zu bytes %s)",
-                                     cur->title, xhdr_lot, cur->art_size, cur->art_ext);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
+        attach_cached_lot_art(rec, cur, xhdr_lot);
         return;
     }
 
@@ -1099,10 +1233,23 @@ void recorder_on_id3(song_recorder_t *rec, unsigned int program, const char *tit
         if (rec->record_initial) {
             start_new_song(rec, new_title, new_artist, new_album, xhdr_lot);
         } else {
+            strncpy(rec->initial_skipped_title, new_title, sizeof(rec->initial_skipped_title) - 1);
+            rec->initial_skipped_title[sizeof(rec->initial_skipped_title) - 1] = '\0';
+            strncpy(rec->initial_skipped_artist, new_artist, sizeof(rec->initial_skipped_artist) - 1);
+            rec->initial_skipped_artist[sizeof(rec->initial_skipped_artist) - 1] = '\0';
             log_info("[RECORDER] In-progress track detected: \"%s\" by \"%s\" (discarding partial track until next song)",
                      new_title, new_artist);
         }
     } else {
+        /* Still receiving repeated ID3 packets for the skipped initial partial song? */
+        if (!cur && !rec->record_initial &&
+            (rec->initial_skipped_title[0] != '\0' || rec->initial_skipped_artist[0] != '\0') &&
+            strncmp(rec->initial_skipped_title, new_title, sizeof(rec->initial_skipped_title) - 1) == 0 &&
+            strncmp(rec->initial_skipped_artist, new_artist, sizeof(rec->initial_skipped_artist) - 1) == 0) {
+            return;
+        }
+        rec->initial_skipped_title[0] = '\0';
+        rec->initial_skipped_artist[0] = '\0';
         start_new_song(rec, new_title, new_artist, new_album, xhdr_lot);
     }
 }

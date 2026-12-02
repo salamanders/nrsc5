@@ -1,12 +1,14 @@
 #!/bin/bash
 set -u
 
-NRSC5_BIN="/home/benjamin/nrsc5/build/src/nrsc5"
+NRSC5_BIN="${NRSC5_BIN:-/home/benjamin/nrsc5/build/src/nrsc5}"
 RECORDINGS_DIR="${RECORDINGS_DIR:-/home/benjamin/nrsc5/recordings/raw}"
 CONF_FILE="${CONF_FILE:-/home/benjamin/nrsc5/stations.conf}"
-PREROLL="${NRSC5_PREROLL:-2.5}"
+PREROLL="${NRSC5_RECORDER_PREROLL:-${NRSC5_PREROLL:-15}}"
+POSTROLL="${NRSC5_RECORDER_POSTROLL:-15}"
+LOG_LEVEL="${NRSC5_LOG_LEVEL:-3}"
 STATUS_FILE="${RECORDINGS_DIR}/.current_station"
-PROBE_TIMEOUT_SEC=6
+PROBE_TIMEOUT_SEC="${PROBE_TIMEOUT_SEC:-10}"
 PROBE_AUDIO_MIN_BYTES=1024
 
 echo "[recorder-launcher] Starting radio probe sequence..."
@@ -24,10 +26,23 @@ fi
 mkdir -p "$RECORDINGS_DIR"
 
 TMP_PROBE="/tmp/.nrsc5_probe_$$_${RANDOM}.hdc"
+stop_probe_pid() {
+    local pid="$1"
+    [ -z "$pid" ] && return 0
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
 cleanup_probe() {
     if [ -n "${PROBE_PID:-}" ]; then
-        kill "$PROBE_PID" 2>/dev/null || true
-        wait "$PROBE_PID" 2>/dev/null || true
+        stop_probe_pid "$PROBE_PID"
     fi
     rm -f "$TMP_PROBE"
 }
@@ -55,8 +70,8 @@ while IFS= read -r line || [ -n "$line" ]; do
     echo "[recorder-launcher] Probing station: $freq HD$((prog + 1)) ($desc)..."
     rm -f "$TMP_PROBE"
 
-    # Start probe in background
-    "$NRSC5_BIN" -q --dump-hdc "$TMP_PROBE" "$freq" "$prog" >/dev/null 2>&1 &
+    # Start headless probe in background (-o /dev/null -t raw avoids libao audio device failure on headless Pis)
+    "$NRSC5_BIN" -q -o /dev/null -t raw --dump-hdc "$TMP_PROBE" "$freq" "$prog" >/dev/null 2>&1 &
     PROBE_PID=$!
 
     # Poll for audio arrival up to PROBE_TIMEOUT_SEC
@@ -83,14 +98,13 @@ while IFS= read -r line || [ -n "$line" ]; do
         fi
     done
 
-    # Stop probe process
-    kill "$PROBE_PID" 2>/dev/null || true
-    wait "$PROBE_PID" 2>/dev/null || true
+    # Stop probe process with bounded wait + SIGKILL fallback
+    stop_probe_pid "$PROBE_PID"
     unset PROBE_PID
     rm -f "$TMP_PROBE"
 
     # Small settle pause to let RTL-SDR USB endpoints release cleanly
-    sleep 0.5
+    sleep 0.6
 
     if [ "$audio_found" -eq 1 ]; then
         selected_freq="$freq"
@@ -111,7 +125,8 @@ fi
 # Record selected station in status file
 echo "$selected_freq $selected_prog $selected_desc" > "$STATUS_FILE"
 echo "[recorder-launcher] Locked onto: $selected_desc ($selected_freq HD$((selected_prog + 1)))"
-echo "[recorder-launcher] Launching continuous song recorder..."
+echo "[recorder-launcher] Launching continuous song recorder (preroll=${PREROLL}s, postroll=${POSTROLL}s, log_level=${LOG_LEVEL})..."
 
-# Exec replacing shell so systemd directly manages the nrsc5 process
-exec "$NRSC5_BIN" -q --record-songs "$RECORDINGS_DIR" --preroll "$PREROLL" "$selected_freq" "$selected_prog"
+# Exec replacing shell so systemd directly manages the nrsc5 process.
+# Use -l (default 3=WARN) instead of -q so errors/warnings remain visible in journald without per-second MER/BER spam.
+exec "$NRSC5_BIN" -l "$LOG_LEVEL" --record-songs "$RECORDINGS_DIR" --preroll "$PREROLL" --postroll "$POSTROLL" "$selected_freq" "$selected_prog"
