@@ -28,6 +28,7 @@ _synth.log
 /recordings/
 /test_recordings/
 /jukebox/
+/discovery/
 support/*.cu8
 support/*.hdc
 support/*.wav
