@@ -52,17 +52,18 @@ def get_audio_duration(file_path):
 
 
 def get_audio_quality(file_path):
-    """Probes audio stream profile, sample rate, and bitrate via ffprobe."""
+    """Probes audio stream profile, sample rate, channels, and bitrate via ffprobe."""
     cmd = [
         "ffprobe", "-v", "error",
         "-select_streams", "a:0",
-        "-show_entries", "stream=profile,sample_rate,bit_rate",
+        "-show_entries", "stream=profile,sample_rate,channels,bit_rate",
         "-of", "default=noprint_wrappers=1",
         file_path
     ]
     code, out, _ = run_cmd(cmd)
     profile = ""
     sample_rate = 0
+    channels = 0
     bit_rate = 0
     if code == 0:
         for line in out.splitlines():
@@ -78,6 +79,11 @@ def get_audio_quality(file_path):
                     sample_rate = int(v)
                 except ValueError:
                     pass
+            elif k == "channels":
+                try:
+                    channels = int(v)
+                except ValueError:
+                    pass
             elif k == "bit_rate":
                 try:
                     bit_rate = int(v)
@@ -87,6 +93,7 @@ def get_audio_quality(file_path):
     return {
         "profile": profile or ("HE-AAC" if is_he_aac else "LC"),
         "sample_rate": sample_rate,
+        "channels": channels,
         "bit_rate": bit_rate,
         "is_he_aac": is_he_aac,
     }
@@ -152,11 +159,12 @@ def extract_pcm(file_path, sample_rate=SAMPLE_RATE, max_duration=None):
 
 
 def compute_energy_envelope(pcm, sr=SAMPLE_RATE, fps=100):
-    """Computes a smoothed root-mean-square (RMS) energy envelope at `fps` frames per second."""
-    hop = int(sr / fps)
-    win = int(sr * 0.05)  # 50ms smoothing window
+    """Computes a smoothed root-mean-square (RMS) energy envelope and its exact frame rate."""
+    hop = max(1, int(sr / fps))
+    actual_fps = sr / float(hop)
+    win = max(1, int(sr * 0.05))  # 50ms smoothing window
     if len(pcm) < win:
-        return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
+        return np.array([], dtype=np.float32), np.array([], dtype=np.float32), actual_fps
 
     sq = pcm ** 2
     kernel = np.ones(win, dtype=np.float32) / win
@@ -166,100 +174,128 @@ def compute_energy_envelope(pcm, sr=SAMPLE_RATE, fps=100):
     norm = np.linalg.norm(rms_norm)
     if norm > 0:
         rms_norm = rms_norm / norm
-    return rms, rms_norm
+    return rms, rms_norm, actual_fps
 
 
 def _get_cached_envelope(file_path, fps=100, pcm_cache=None):
     if pcm_cache is not None and file_path in pcm_cache:
         return pcm_cache[file_path]
     pcm = extract_pcm(file_path)
-    dur = len(pcm) / SAMPLE_RATE
-    raw_env, env = compute_energy_envelope(pcm, SAMPLE_RATE, fps=fps)
-    res = (dur, raw_env, env)
+    dur = len(pcm) / float(SAMPLE_RATE)
+    raw_env, env, actual_fps = compute_energy_envelope(pcm, SAMPLE_RATE, fps=fps)
+    res = (dur, raw_env, env, actual_fps)
     if pcm_cache is not None:
         pcm_cache[file_path] = res
     return res
 
 
 def multi_capture_alignment(file1, file2, verbose=False, pcm_cache=None):
-    fps = 100  # 10ms resolution
-    dur1, raw_env1, env1 = _get_cached_envelope(file1, fps=fps, pcm_cache=pcm_cache)
-    dur2, raw_env2, env2 = _get_cached_envelope(file2, fps=fps, pcm_cache=pcm_cache)
+    target_fps = 100  # ~10ms resolution
+    dur1, raw_env1, env1, actual_fps = _get_cached_envelope(file1, fps=target_fps, pcm_cache=pcm_cache)
+    dur2, raw_env2, env2, _ = _get_cached_envelope(file2, fps=target_fps, pcm_cache=pcm_cache)
 
     if dur1 < 45.0 or dur2 < 45.0:
         if verbose:
             print(f"    [ALIGN DEBUG] Durations too short ({dur1:.1f}s, {dur2:.1f}s)")
         return None
 
-    if len(env1) < fps * 40 or len(env2) < fps * 40:
+    min_frames = int(40.0 * actual_fps)
+    if len(raw_env1) < min_frames or len(raw_env2) < min_frames:
         return None
 
-    # Step 1: Global Time Alignment using middle 30s anchor of envelope
-    anchor_start = int(30.0 * fps)
-    anchor_len = int(30.0 * fps)
-    anchor = env1[anchor_start : anchor_start + anchor_len]
-    a_norm = np.linalg.norm(anchor)
-    if a_norm == 0:
+    # Step 1: Global Time Alignment using centered adaptive anchor + normalized cross-correlation (ZNCC)
+    anchor_sec = min(30.0, dur1 * 0.40)
+    anchor_len = max(int(10.0 * actual_fps), int(anchor_sec * actual_fps))
+    anchor_start = int(max(15.0, (dur1 - anchor_sec) * 0.5) * actual_fps)
+    if anchor_start + anchor_len > len(raw_env1):
+        anchor_start = max(0, (len(raw_env1) - anchor_len) // 2)
+    anchor_len = min(anchor_len, len(raw_env1) - anchor_start, len(raw_env2))
+    if anchor_len < int(10.0 * actual_fps):
+        return None
+
+    anchor = raw_env1[anchor_start : anchor_start + anchor_len].astype(np.float64)
+    anchor = anchor - np.mean(anchor)
+    a_norm = float(np.linalg.norm(anchor))
+    if a_norm <= 1e-6:
         return None
     anchor = anchor / a_norm
 
-    # Cross-correlate anchor across the entire env2
-    corr = signal.fftconvolve(env2, anchor[::-1], mode="valid")
-    peak_idx = int(np.argmax(corr))
-    peak_val = corr[peak_idx]
+    # Zero-mean normalized sliding cross-correlation over raw_env2 so loud ads cannot bias argmax
+    env2_f64 = raw_env2.astype(np.float64)
+    num = signal.fftconvolve(env2_f64, anchor[::-1], mode="valid")
+    cs = np.concatenate(([0.0], np.cumsum(env2_f64)))
+    cs2 = np.concatenate(([0.0], np.cumsum(env2_f64 ** 2)))
+    win_sum = cs[anchor_len:] - cs[:-anchor_len]
+    win_sq = cs2[anchor_len:] - cs2[:-anchor_len]
+    win_var = np.maximum(0.0, win_sq - (win_sum ** 2) / float(anchor_len))
+    denom = np.sqrt(win_var)
+    ncc = np.zeros_like(num, dtype=np.float64)
+    valid_mask = denom > 1e-4
+    ncc[valid_mask] = num[valid_mask] / denom[valid_mask]
 
-    matched_seg = env2[peak_idx : peak_idx + len(anchor)]
-    seg_norm = np.linalg.norm(matched_seg)
-    norm_corr = float(peak_val / seg_norm) if seg_norm > 0 else 0.0
+    peak_idx = int(np.argmax(ncc))
+    norm_corr = float(ncc[peak_idx])
 
     offset_frames = peak_idx - anchor_start
-    offset_sec = offset_frames / float(fps)
+    offset_sec = offset_frames / actual_fps
 
     def local_correlation(slice1, slice2):
+        if len(slice1) != len(slice2) or len(slice1) == 0:
+            return 0.0
         s1 = slice1 - np.mean(slice1)
         s2 = slice2 - np.mean(slice2)
-        n1 = np.linalg.norm(s1)
-        n2 = np.linalg.norm(s2)
+        n1 = float(np.linalg.norm(s1))
+        n2 = float(np.linalg.norm(s2))
         if n1 > 1e-4 and n2 > 1e-4:
             return float(np.dot(s1, s2) / (n1 * n2))
-        return 1.0 if abs(np.mean(slice1) - np.mean(slice2)) < 0.05 else 0.0
+        # Silence/near-constant audio carries no musical structure; never treat as correlated music
+        return 0.0
 
-    eval_win = int(0.6 * fps)  # 600ms window
-    step = 4                   # 40ms step
+    eval_win = max(1, int(0.6 * actual_fps))  # 600ms window
+    step = 4                                  # ~40ms step
 
     if verbose:
-        print(f"    [ALIGN DEBUG] Envelope peak_val={peak_val:.2f}, norm_corr={norm_corr:.4f}, offset={offset_sec:.3f}s")
+        print(f"    [ALIGN DEBUG] Envelope ZNCC norm_corr={norm_corr:.4f}, offset={offset_sec:.3f}s (fps={actual_fps:.3f})")
 
     if norm_corr < 0.65:
         if verbose:
             print(f"    [ALIGN DEBUG] norm_corr {norm_corr:.4f} < 0.65, insufficient correlation")
         return None
 
-    # Step 2: Search for intro boundary in [0s, 25s] window
-    intro_scan_end = min(int(25.0 * fps), int(dur1 * 0.3 * fps))
+    # Step 2: Search for intro boundary in [0s, 25s] window with 2-window confirmation
+    intro_scan_end = min(int(25.0 * actual_fps), int(dur1 * 0.3 * actual_fps), len(raw_env1) - eval_win)
     trim_start = 0.0
-    for f in range(eval_win, intro_scan_end, step):
+    intro_confirmed = False
+    for f in range(0, max(0, intro_scan_end), step):
         f2 = f + offset_frames
-        if f2 >= 0 and (f2 + eval_win) <= len(raw_env2):
+        if f2 >= 0 and (f + eval_win) <= len(raw_env1) and (f2 + eval_win) <= len(raw_env2):
             r = local_correlation(raw_env1[f : f + eval_win], raw_env2[f2 : f2 + eval_win])
             if r > 0.70:
-                trim_start = max(0.0, (f - step) / float(fps))
-                break
+                f_next = f + eval_win
+                f2_next = f_next + offset_frames
+                if (f_next + eval_win) <= len(raw_env1) and f2_next >= 0 and (f2_next + eval_win) <= len(raw_env2):
+                    r_next = local_correlation(raw_env1[f_next : f_next + eval_win], raw_env2[f2_next : f2_next + eval_win])
+                    if r_next > 0.70:
+                        trim_start = max(0.0, (f - step) / actual_fps)
+                        intro_confirmed = True
+                        break
 
-    # Step 3: Search for outro boundary in [dur - 35s, dur] window
-    outro_scan_start = max(int((dur1 - 35.0) * fps), int(dur1 * 0.7 * fps))
+    # Step 3: Search for outro boundary in [dur - 35s, dur] window with 2-window confirmation
+    outro_scan_start = max(int((dur1 - 35.0) * actual_fps), int(dur1 * 0.7 * actual_fps))
     trim_end = dur1
-    for f in range(outro_scan_start, len(raw_env1) - eval_win, step):
+    outro_confirmed = False
+    for f in range(outro_scan_start, max(outro_scan_start, len(raw_env1) - eval_win), step):
         f2 = f + offset_frames
-        if f2 >= 0 and (f2 + eval_win) <= len(raw_env2):
+        if f2 >= 0 and (f + eval_win) <= len(raw_env1) and (f2 + eval_win) <= len(raw_env2):
             r = local_correlation(raw_env1[f : f + eval_win], raw_env2[f2 : f2 + eval_win])
             if r < 0.40:
                 f_next = f + eval_win
                 f2_next = f_next + offset_frames
-                if f2_next + eval_win <= len(raw_env2):
+                if (f_next + eval_win) <= len(raw_env1) and f2_next >= 0 and (f2_next + eval_win) <= len(raw_env2):
                     r_next = local_correlation(raw_env1[f_next : f_next + eval_win], raw_env2[f2_next : f2_next + eval_win])
                     if r_next < 0.40:
-                        trim_end = f / float(fps)
+                        trim_end = f / actual_fps
+                        outro_confirmed = True
                         break
 
     confidence = min(0.99, norm_corr)
@@ -268,7 +304,10 @@ def multi_capture_alignment(file1, file2, verbose=False, pcm_cache=None):
         confidence = 0.40
 
     if verbose:
-        print(f"    [ALIGN DEBUG] Divergence points: start={trim_start:.2f}s, end={trim_end:.2f}s, conf={confidence:.2f}")
+        print(
+            f"    [ALIGN DEBUG] Divergence points: start={trim_start:.2f}s (confirmed={intro_confirmed}), "
+            f"end={trim_end:.2f}s (confirmed={outro_confirmed}), conf={confidence:.2f}"
+        )
 
     return {
         "method": "cross_correlation_divergence",
@@ -276,6 +315,8 @@ def multi_capture_alignment(file1, file2, verbose=False, pcm_cache=None):
         "compared_file": file2,
         "trim_start": trim_start,
         "trim_end": trim_end,
+        "intro_confirmed": intro_confirmed,
+        "outro_confirmed": outro_confirmed,
         "confidence": confidence,
         "offset_sec": offset_sec,
         "norm_corr": norm_corr,
@@ -283,19 +324,25 @@ def multi_capture_alignment(file1, file2, verbose=False, pcm_cache=None):
     }
 
 
-def find_raw_song_groups(base_dir):
+def find_raw_song_groups(base_dir, min_age_sec=0.0):
     """Finds all raw takes in base_dir grouped by (artist, clean_title)."""
     groups = {}
     if not os.path.isdir(base_dir):
         return groups
 
+    now = time.time()
     for root, dirs, files in os.walk(base_dir):
         for f in sorted(files):
             if f.lower().endswith(".m4a") and not f.startswith("."):
                 full_path = os.path.join(root, f)
                 try:
-                    if os.path.getsize(full_path) <= 1024:
+                    st = os.stat(full_path)
+                    if st.st_size <= 1024:
                         continue
+                    if min_age_sec > 0.0:
+                        txt_path = os.path.splitext(full_path)[0] + ".txt"
+                        if not os.path.isfile(txt_path) and (now - st.st_mtime) < min_age_sec:
+                            continue
                 except OSError:
                     continue
 
@@ -304,7 +351,7 @@ def find_raw_song_groups(base_dir):
                 artist = parts[0] if len(parts) >= 2 else "Unknown"
 
                 raw_name = os.path.splitext(parts[-1])[0]
-                clean_title = re.sub(r"_\d{3}$", "", raw_name)
+                clean_title = re.sub(r"_(?:\d{3}|\d{9,10})$", "", raw_name)
                 key = (artist, clean_title)
                 if key not in groups:
                     groups[key] = []
@@ -317,8 +364,9 @@ def find_raw_song_groups(base_dir):
 
 
 def execute_lossless_trim(input_path, trim_start, trim_end, out_path, trim_comment=None):
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    tmp_out = out_path + ".trimmed.tmp.m4a"
+    out_dir = os.path.dirname(out_path)
+    os.makedirs(out_dir, exist_ok=True)
+    tmp_out = os.path.join(out_dir, f".trimmed.{os.path.basename(out_path)}.tmp.m4a")
     cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-ss", f"{trim_start:.3f}",
@@ -326,13 +374,16 @@ def execute_lossless_trim(input_path, trim_start, trim_end, out_path, trim_comme
         "-i", input_path,
         "-c", "copy",
         "-map", "0",
+        "-avoid_negative_ts", "make_zero",
     ]
     if trim_comment:
         cmd.extend(["-metadata", f"comment={trim_comment}"])
     cmd.append(tmp_out)
 
-    code, _, _ = run_cmd(cmd)
+    code, _, err = run_cmd(cmd)
     if code != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) <= 1024:
+        if err and err.strip():
+            print(f"    [FFMPEG ERROR] {err.strip()}", file=sys.stderr)
         if os.path.isfile(tmp_out):
             try:
                 os.unlink(tmp_out)
@@ -358,6 +409,8 @@ def write_jukebox_companion_txt(txt_path, trim_info, artist, title):
         f"source_take: {os.path.basename(trim_info['primary_file'])}",
         f"source_profile: {q.get('profile', 'unknown')}",
         f"source_sample_rate: {q.get('sample_rate', 0)}",
+        f"source_channels: {q.get('channels', 0)}",
+        f"source_bit_rate: {q.get('bit_rate', 0)}",
         f"compared_take: {os.path.basename(trim_info['compared_file'])}",
         f"norm_corr: {trim_info.get('norm_corr', 0.0):.4f}"
     ]
@@ -367,25 +420,33 @@ def write_jukebox_companion_txt(txt_path, trim_info, artist, title):
 
 def select_best_alignment(valid_aligns, qualities, intro_loss_tolerance=INTRO_LOSS_TOLERANCE_SEC):
     """
-    Ranks validated alignment pairs to prefer 44.1 kHz / HE-AAC takes over
-    legacy 22.05 kHz AAC-LC takes, without sacrificing a clean intro/outro
-    when a DJ talked over a higher-quality take.
+    Ranks validated alignment pairs to prefer confirmed bounds and higher audio
+    quality (44.1 kHz HE-AAC, stereo, higher bitrate tier) without sacrificing
+    a clean intro/outro when a DJ talked over a higher-quality take.
     """
     if not valid_aligns:
         return None
 
-    max_trimmed_dur = max(a["trim_end"] - a["trim_start"] for a in valid_aligns)
+    confirmed = [a for a in valid_aligns if a.get("intro_confirmed") and a.get("outro_confirmed")]
+    ref_pool = confirmed if confirmed else valid_aligns
+    max_trimmed_dur = max(a["trim_end"] - a["trim_start"] for a in ref_pool)
 
     def rank_key(a):
         q = qualities.get(a["primary_file"], {})
         trimmed_dur = a["trim_end"] - a["trim_start"]
+        bounds_confirmed = 1 if (a.get("intro_confirmed") and a.get("outro_confirmed")) else 0
         clean_bounds = 1 if trimmed_dur >= (max_trimmed_dur - intro_loss_tolerance) else 0
         quality_tier = 1 if q.get("is_he_aac") else 0
+        stereo_tier = 1 if q.get("channels", 2) >= 2 else 0
+        bitrate_tier = q.get("bit_rate", 0) // 16000
         return (
+            bounds_confirmed,
             clean_bounds,
             quality_tier,
+            stereo_tier,
             q.get("sample_rate", 0),
-            round(a["confidence"], 3),
+            bitrate_tier,
+            round(a["confidence"], 2),
             round(trimmed_dur, 1),
             q.get("bit_rate", 0),
         )
@@ -406,7 +467,9 @@ def analyze_song(artist, title, raw_paths, jukebox_dir, threshold=CONFIDENCE_THR
     # 1. Already verified in Jukebox?
     if os.path.isfile(canonical_m4a):
         txt_data = parse_companion_txt(canonical_txt)
-        dur = txt_data.get("trimmed_duration_sec", get_audio_duration(canonical_m4a))
+        dur = txt_data.get("trimmed_duration_sec")
+        if dur is None:
+            dur = get_audio_duration(canonical_m4a)
         conf = txt_data.get("trim_confidence", 1.0)
         method = txt_data.get("trim_method", "cross_correlation_divergence")
         return {
@@ -421,10 +484,9 @@ def analyze_song(artist, title, raw_paths, jukebox_dir, threshold=CONFIDENCE_THR
 
     # 2. Strict 2-Airing Rule: < 2 takes cannot be verified
     if len(raw_paths) < 2:
-        dur = get_audio_duration(raw_paths[0]) if raw_paths else 0.0
         return {
             "status": "pending_second_airing",
-            "duration": dur,
+            "duration": 0.0,
             "confidence": 0.0,
             "raw_takes_count": len(raw_paths),
             "primary_file": raw_paths[0] if raw_paths else None
@@ -436,6 +498,7 @@ def analyze_song(artist, title, raw_paths, jukebox_dir, threshold=CONFIDENCE_THR
         raw_paths,
         key=lambda p: (
             -int(qualities[p]["is_he_aac"]),
+            -int(qualities[p].get("channels", 2) >= 2),
             -qualities[p]["sample_rate"],
             -qualities[p]["bit_rate"],
             p,
@@ -452,7 +515,8 @@ def analyze_song(artist, title, raw_paths, jukebox_dir, threshold=CONFIDENCE_THR
             if verbose:
                 q_i = qualities[ordered_paths[i]]
                 print(f"    [ANALYZE] Correlating: {os.path.basename(ordered_paths[i])} "
-                      f"({q_i['profile']} {q_i['sample_rate']}Hz) vs {os.path.basename(ordered_paths[j])}")
+                      f"({q_i['profile']} {q_i['sample_rate']}Hz {q_i.get('channels', 0)}ch) "
+                      f"vs {os.path.basename(ordered_paths[j])}")
             align_res = multi_capture_alignment(
                 ordered_paths[i], ordered_paths[j], verbose=verbose, pcm_cache=pcm_cache
             )
@@ -473,7 +537,7 @@ def analyze_song(artist, title, raw_paths, jukebox_dir, threshold=CONFIDENCE_THR
     # 4. Takes exist but correlation failed to meet quality threshold
     return {
         "status": "correlation_ambiguous",
-        "duration": get_audio_duration(ordered_paths[0]),
+        "duration": 0.0,
         "confidence": best_rejected_conf,
         "raw_takes_count": len(raw_paths),
         "primary_file": ordered_paths[0]
@@ -481,8 +545,9 @@ def analyze_song(artist, title, raw_paths, jukebox_dir, threshold=CONFIDENCE_THR
 
 
 def process_library(recordings_dir, jukebox_dir, is_apply=False, threshold=CONFIDENCE_THRESHOLD,
-                    song_filter=None, artist_filter=None, title_filter=None, verbose=False, quiet=False):
-    groups = find_raw_song_groups(recordings_dir)
+                    song_filter=None, artist_filter=None, title_filter=None, verbose=False, quiet=False,
+                    min_age_sec=0.0, ambiguous_cache=None):
+    groups = find_raw_song_groups(recordings_dir, min_age_sec=min_age_sec)
     total_groups = len(groups)
 
     if not quiet:
@@ -504,14 +569,29 @@ def process_library(recordings_dir, jukebox_dir, is_apply=False, threshold=CONFI
         if song_filter and (song_filter.lower() not in title.lower() and song_filter.lower() not in artist.lower()):
             continue
 
-        res = analyze_song(
-            artist, title, paths, jukebox_dir,
-            threshold=threshold, verbose=verbose
-        )
+        key = (artist, title)
+        path_sig = tuple(paths)
+        if ambiguous_cache is not None and ambiguous_cache.get(key) == path_sig:
+            ambiguous_count += 1
+            continue
+
+        try:
+            res = analyze_song(
+                artist, title, paths, jukebox_dir,
+                threshold=threshold, verbose=verbose
+            )
+        except Exception as exc:
+            print(f"⚠️  [ERROR]     \"{title}\" by {artist}: skipping due to analysis error: {exc}", file=sys.stderr)
+            if ambiguous_cache is not None:
+                ambiguous_cache[key] = path_sig
+            continue
+
         status = res["status"]
 
         if status == "already_in_jukebox":
             already_jukebox_count += 1
+            if ambiguous_cache is not None:
+                ambiguous_cache.pop(key, None)
             if not quiet:
                 dur = res.get("duration", 0.0)
                 print(f"🎵 [JUKEBOX]   \"{title}\" by {artist}: verified in jukebox ({dur:.1f}s, {res['raw_takes_count']} raw takes archived)")
@@ -526,7 +606,7 @@ def process_library(recordings_dir, jukebox_dir, is_apply=False, threshold=CONFI
             src_take = os.path.basename(res["primary_file"])
             ref_take = os.path.basename(res["compared_file"])
             q = res.get("primary_quality") or {}
-            qual_str = f" [{q['profile']} {q['sample_rate']}Hz]" if q.get("sample_rate") else ""
+            qual_str = f" [{q['profile']} {q['sample_rate']}Hz {q.get('channels', 0)}ch]" if q.get("sample_rate") else ""
 
             if not quiet or is_apply:
                 print(f"✨ [MINTABLE]  \"{title}\" by {artist} ({res['raw_takes_count']} takes): "
@@ -541,6 +621,8 @@ def process_library(recordings_dir, jukebox_dir, is_apply=False, threshold=CONFI
                 )
                 if ok:
                     write_jukebox_companion_txt(res["canonical_txt"], res, artist, title)
+                    if ambiguous_cache is not None:
+                        ambiguous_cache.pop(key, None)
                     minted_count += 1
                     print(f"    -> Successfully minted to {res['canonical_m4a']}")
                 else:
@@ -553,6 +635,8 @@ def process_library(recordings_dir, jukebox_dir, is_apply=False, threshold=CONFI
 
         elif status == "correlation_ambiguous":
             ambiguous_count += 1
+            if ambiguous_cache is not None:
+                ambiguous_cache[key] = path_sig
             if not quiet:
                 conf = res.get("confidence", 0.0)
                 print(f"⚠️  [AMBIGUOUS] \"{title}\" by {artist}: {res['raw_takes_count']} takes, but correlation did not meet threshold ({conf:.2f} < {threshold:.2f})")
@@ -589,23 +673,29 @@ def main():
 
     if args.watch is not None:
         interval = max(5, args.watch)
-        print(f"[JUKEBOX BUILDER] Watch mode active: polling {args.recordings_dir} every {interval}s.")
+        watch_apply = not args.dry_run
+        ambiguous_cache = {}
+        print(
+            f"[JUKEBOX BUILDER] Watch mode active ({'dry-run' if args.dry_run else 'apply'}): "
+            f"polling {args.recordings_dir} every {interval}s."
+        )
         print("Press Ctrl+C to stop.\n")
         try:
             while True:
                 process_library(
-                    args.recordings_dir, args.jukebox_dir, is_apply=True,
+                    args.recordings_dir, args.jukebox_dir, is_apply=watch_apply,
                     threshold=args.threshold, song_filter=args.song,
                     artist_filter=args.artist, title_filter=args.title,
-                    verbose=args.verbose, quiet=True
+                    verbose=args.verbose, quiet=not args.dry_run,
+                    min_age_sec=5.0, ambiguous_cache=ambiguous_cache
                 )
                 time.sleep(interval)
         except KeyboardInterrupt:
             print("\n[JUKEBOX BUILDER] Watch mode stopped.")
         return
 
-    # Default one-shot run
-    is_apply = args.apply
+    # Default one-shot run (--dry-run always overrides --apply)
+    is_apply = args.apply and not args.dry_run
     process_library(
         args.recordings_dir, args.jukebox_dir, is_apply=is_apply,
         threshold=args.threshold, song_filter=args.song,
