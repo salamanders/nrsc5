@@ -351,7 +351,11 @@ static int unescape_hdlc(uint8_t *data, int length)
     for (int i = 0; i < length; i++)
     {
         if (data[i] == 0x7D)
-            *p++ = data[++i] | 0x20;
+        {
+            if (++i >= length)
+                return 0;
+            *p++ = data[i] | 0x20;
+        }
         else
             *p++ = data[i];
     }
@@ -494,6 +498,9 @@ static size_t process_fixed_data(frame_t *st, size_t length, logical_channel_t l
             return p - st->buffer;
     }
 
+    if ((size_t)(p - st->buffer) < ccc_data->sync_width)
+        return 0;
+
     p -= ccc_data->sync_width;
     parse_hdlc(st, process_fixed_ccc, ccc_data->ccc_buf, &ccc_data->ccc_idx, sizeof(ccc_data->ccc_buf), p, ccc_data->sync_width, lc);
 
@@ -508,6 +515,12 @@ static size_t process_fixed_data(frame_t *st, size_t length, logical_channel_t l
 
         if (length == 0)
             continue;
+
+        if (p - st->buffer < length)
+        {
+            log_warn("fixed subchannel length %d exceeds buffer", length);
+            return 0;
+        }
 
         p -= length;
         for (int j = 0; j < length; j++)
@@ -543,7 +556,7 @@ void frame_process(frame_t *st, size_t length, logical_channel_t lc, unsigned in
     if (!has_audio(pci))
         return;
 
-    while (offset < audio_end - RS_CODEWORD_LEN)
+    while (offset + RS_CODEWORD_LEN < audio_end)
     {
         unsigned int start = offset;
         unsigned int j, lc_bits, loc_bytes, prog, avg, seq, output_offset;
@@ -573,12 +586,12 @@ void frame_process(frame_t *st, size_t length, logical_channel_t lc, unsigned in
         if (hdr.stream_id >= MAX_STREAMS)
         {
             log_warn("invalid stream_id: %d", hdr.stream_id);
-            offset = start + locations[hdr.nop - 1] + 1;
+            offset = start + (hdr.nop > 0 ? locations[hdr.nop - 1] : hdr.la_location) + 1;
             continue;
         }
 
         if (hdr.hef)
-            offset += parse_hef(st->buffer + offset, audio_end - offset, &hef);
+            offset += parse_hef(st->buffer + offset, start + hdr.la_location + 1 - offset, &hef);
         prog = hef.prog_num;
         audio_service_t *service = &st->services[prog];
 

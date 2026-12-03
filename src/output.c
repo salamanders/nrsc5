@@ -610,13 +610,17 @@ static void parse_sig(output_t *st, uint8_t *buf, unsigned int len)
     memcpy(st->sig_bytes, buf, len);
     st->sig_len = len;
 
-    while (p < buf + len)
+    uint8_t *end = buf + len;
+    while (p < end)
     {
         uint8_t type = *p++;
         switch (type & 0xF0)
         {
         case 0x40:
         {
+            if (end - p < 3)
+                goto done;
+
             uint16_t service_number = p[0] | (p[1] << 8);
             int service_idx;
 
@@ -650,7 +654,11 @@ static void parse_sig(output_t *st, uint8_t *buf, unsigned int len)
         case 0x60:
         {
             // length (1-byte) value (length - 1)
+            if (p >= end)
+                goto done;
             uint8_t l = *p++;
+            if (l < 1 || end - p < l - 1)
+                goto done;
             if (service == NULL)
             {
                 log_warn("Invalid SIG data (%02X)", type);
@@ -658,10 +666,15 @@ static void parse_sig(output_t *st, uint8_t *buf, unsigned int len)
             }
             else if (type == 0x69)
             {
+                if (l < 2)
+                    goto done;
+                free(service->name);
                 service->name = iso_8859_1_to_utf_8(p + 1, l - 2);
             }
             else if (type == 0x67)
             {
+                if (l < 13)
+                    goto done;
                 sig_component_t *comp;
                 uint8_t component_id = p[0];
                 int component_idx = find_component(service, component_id);
@@ -682,6 +695,8 @@ static void parse_sig(output_t *st, uint8_t *buf, unsigned int len)
             }
             else if (type == 0x66)
             {
+                if (l < 12)
+                    goto done;
                 sig_component_t *comp;
                 uint8_t component_id = p[0];
                 int component_idx = find_component(service, component_id);
@@ -703,7 +718,7 @@ static void parse_sig(output_t *st, uint8_t *buf, unsigned int len)
             break;
         }
         default:
-            log_warn("unexpected byte %02X", *p);
+            log_warn("unexpected byte %02X", type);
             goto done;
         }
     }
