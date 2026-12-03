@@ -530,6 +530,17 @@ static int sis_decode_station_message(pids_t *st, const uint8_t* bits)
 
     if (current_frame == 0)
     {
+        const int priority = bits[off++];
+        const encoding_t encoding = decode_int(bits, &off, 3);
+        const int len = (int)decode_int(bits, &off, 8);
+        const unsigned int checksum = decode_int(bits, &off, 7);
+
+        if (len > MAX_MESSAGE_LEN)
+        {
+            log_warn("Invalid station message length: %d", len);
+            return 0;
+        }
+
         if (seq != st->message_seq)
         {
             memset(st->message, 0, sizeof(st->message));
@@ -537,10 +548,10 @@ static int sis_decode_station_message(pids_t *st, const uint8_t* bits)
             st->message_seq = seq;
             st->message_displayed = 0;
         }
-        st->message_priority = bits[off++];
-        st->message_encoding = decode_int(bits, &off, 3);
-        st->message_len = (int)decode_int(bits, &off, 8);
-        st->message_checksum = decode_int(bits, &off, 7);
+        st->message_priority = priority;
+        st->message_encoding = encoding;
+        st->message_len = len;
+        st->message_checksum = checksum;
         for (j = 0; j < 4; j++)
             st->message[j] = (char)decode_int(bits, &off, 8);
     }
@@ -811,9 +822,18 @@ static int sis_decode_universal_short_station_name(pids_t *st, const uint8_t *bi
     {
         if (current_frame == 0)
         {
-            st->slogan_encoding = decode_int(bits, &off, 3);
+            const encoding_t encoding = decode_int(bits, &off, 3);
             off += 3; // reserved
-            st->slogan_len = (int)decode_int(bits, &off, 7);
+            const int len = (int)decode_int(bits, &off, 7);
+
+            if (len > MAX_SLOGAN_LEN)
+            {
+                log_warn("Invalid station slogan length: %d", len);
+                return 0;
+            }
+
+            st->slogan_encoding = encoding;
+            st->slogan_len = len;
             for (j = 0; j < 5; j++)
                 st->slogan[j] = (char)decode_int(bits, &off, 8);
         }
@@ -862,6 +882,17 @@ static int sis_decode_emergency_alerts(pids_t *st, const uint8_t *bits)
 
     if (current_frame == 0)
     {
+        const encoding_t encoding = decode_int(bits, &off, 3);
+        const int len = (int)decode_int(bits, &off, 9);
+        const int crc = (int)decode_int(bits, &off, 7);
+        const int cnt_len = 1 + (2 * (int)decode_int(bits, &off, 5));
+
+        if (len > MAX_ALERT_LEN)
+        {
+            log_warn("Invalid alert length: %d", len);
+            return 0;
+        }
+
         if (seq != st->alert_seq)
         {
             memset(st->alert, 0, sizeof(st->alert));
@@ -869,10 +900,10 @@ static int sis_decode_emergency_alerts(pids_t *st, const uint8_t *bits)
             st->alert_seq = seq;
             st->alert_displayed = 0;
         }
-        st->alert_encoding = decode_int(bits, &off, 3);
-        st->alert_len = (int)decode_int(bits, &off, 9);
-        st->alert_crc = (int)decode_int(bits, &off, 7);
-        st->alert_cnt_len = 1 + (2 * (int)decode_int(bits, &off, 5));
+        st->alert_encoding = encoding;
+        st->alert_len = len;
+        st->alert_crc = crc;
+        st->alert_cnt_len = cnt_len;
         for (j = 0; j < 3; j++)
             st->alert[j] = (char)decode_int(bits, &off, 8);
     }

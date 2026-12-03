@@ -187,10 +187,10 @@ int rtltcp_reset_buffer(rtltcp_t *st, size_t cnt)
         if (cnt < to_read)
             to_read = cnt;
 
-        to_read = recv(st->socket, buf, to_read, 0);
-        if (to_read <= 0)
+        int ret = recv(st->socket, buf, to_read, 0);
+        if (ret <= 0)
             return 1;
-        cnt -= to_read;
+        cnt -= ret;
     }
     return 0;
 }
