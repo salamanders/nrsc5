@@ -169,20 +169,22 @@ static uint32_t br_peek(const bitreader_t *br, int n)
 typedef struct {
     uint8_t buf[MAX_FRAME_BYTES];
     size_t nbits;
+    int overflow;
 } bitwriter_t;
 
 static void wb_reset(bitwriter_t *bw)
 {
     memset(bw->buf, 0, sizeof(bw->buf));
     bw->nbits = 0;
+    bw->overflow = 0;
 }
 
 static void wb_bit(bitwriter_t *bw, int b)
 {
     size_t byte;
     if (bw->nbits >= sizeof(bw->buf) * 8) {
-        fprintf(stderr, "hdc2aac: internal error: output overflow\n");
-        exit(1);
+        bw->overflow = 1;
+        return;
     }
     byte = bw->nbits >> 3;
     if (b) bw->buf[byte] |= (uint8_t)(0x80u >> (bw->nbits & 7));
@@ -317,7 +319,7 @@ static int parse_section_data(bitreader_t *br, ics_t *ics)
                 len_incr = (int)br_bits(br, sect_bits);
             }
             len += len_incr;
-            if (len > sect_lim || k + len > ics->max_sfb)
+            if (len == 0 || len > sect_lim || k + len > ics->max_sfb)
                 return -1;
             {
                 int sfb;
@@ -783,6 +785,26 @@ static int emit_sbr_fil(bitwriter_t *bw, const bitreader_t *src,
 
     ext_bits = 4 + out_sbr_bits;
     cnt = (ext_bits + 7) / 8;
+    if (cnt > MAX_FIL_BYTES) {
+        size_t min_bits = stereo ? 1 : ((skip_pos - sbr_from) + 2);
+        size_t last_one = 0;
+        for (size_t i = sbr_nbits; i > min_bits; i--) {
+            size_t bit_pos = sbr_from + i - 1;
+            if ((src->buf[bit_pos >> 3] >> (7 - (bit_pos & 7))) & 1) {
+                last_one = i;
+                break;
+            }
+        }
+        size_t trimmed = last_one + 16;
+        if (trimmed < min_bits)
+            trimmed = min_bits;
+        if (trimmed < sbr_nbits) {
+            sbr_nbits = trimmed;
+            out_sbr_bits = stereo ? sbr_nbits : (sbr_nbits - 1);
+            ext_bits = 4 + out_sbr_bits;
+            cnt = (ext_bits + 7) / 8;
+        }
+    }
     if (cnt == 0 || cnt > MAX_FIL_BYTES)
         return 0;
 
@@ -840,6 +862,8 @@ static size_t emit_raw_block(bitwriter_t *bw, const bitreader_t *src,
 
     wb_bits(bw, ID_END, LEN_SE_ID);
     wb_align(bw);
+    if (bw->overflow)
+        return 0;
     return bw->nbits / 8;
 }
 
@@ -984,6 +1008,13 @@ int main(int argc, char **argv)
             last_stereo = pf.stereo;
 
             out_len = emit_raw_block(&bw, &src, &pf, &sbr_emitted);
+            if (out_len == 0) {
+                warn("frame %lu at offset %lu overflowed output buffer, skipped",
+                     total_frames, (unsigned long)pos);
+                stat_frames_bad++;
+                pos += frame_len;
+                continue;
+            }
             if (pf.has_fil) {
                 if (sbr_emitted) stat_sbr_preserved++;
                 else stat_sbr_dropped++;

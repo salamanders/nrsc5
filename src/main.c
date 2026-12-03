@@ -333,6 +333,7 @@ static void callback(const nrsc5_event_t *evt, void *opaque)
     switch (evt->event)
     {
     case NRSC5_EVENT_LOST_DEVICE:
+        st->interrupted = 1;
         done_signal(st);
         break;
     case NRSC5_EVENT_AGC:
@@ -357,7 +358,7 @@ static void callback(const nrsc5_event_t *evt, void *opaque)
             if (st->recorder)
                 recorder_on_hdc(st->recorder, evt->hdc.program, evt->hdc.data, evt->hdc.count, evt->hdc.flags);
 
-            if (st->hdc_file)
+            if (st->hdc_file && evt->hdc.count > 0 && !(evt->hdc.flags & NRSC5_PKT_FLAGS_CRC_ERROR))
                 dump_hdc(st->hdc_file, evt->hdc.data, evt->hdc.count);
 
             st->audio_packets++;
@@ -410,13 +411,19 @@ static void callback(const nrsc5_event_t *evt, void *opaque)
         break;
     case NRSC5_EVENT_LOST_SYNC:
         log_info("Lost synchronization");
+        if (st->recorder)
+            recorder_on_lost_sync(st->recorder);
         break;
     case NRSC5_EVENT_ID3:
         if (evt->id3.program == st->program)
         {
             if (st->recorder)
+            {
+                int art_lot = (evt->id3.xhdr.param >= 0 && evt->id3.xhdr.mime == NRSC5_MIME_PRIMARY_IMAGE)
+                              ? evt->id3.xhdr.lot : -1;
                 recorder_on_id3(st->recorder, evt->id3.program, evt->id3.title, evt->id3.artist,
-                                evt->id3.album, (evt->id3.xhdr.param >= 0 ? evt->id3.xhdr.lot : -1));
+                                evt->id3.album, art_lot);
+            }
 
             if (evt->id3.title)
                 log_info("Title: %s", evt->id3.title);
@@ -469,8 +476,15 @@ static void callback(const nrsc5_event_t *evt, void *opaque)
         log_debug("Packet data: port=%04X seq=%04X mime=%08X size=%d", evt->packet.component->data.port, evt->packet.seq, evt->packet.component->data.mime, evt->packet.size);
         break;
     case NRSC5_EVENT_LOT:
-        if (st->recorder)
+        if (st->recorder &&
+            evt->lot.service &&
+            evt->lot.service->type == NRSC5_SIG_SERVICE_AUDIO &&
+            evt->lot.service->number == st->program + 1 &&
+            evt->lot.component &&
+            evt->lot.component->data.mime == NRSC5_MIME_PRIMARY_IMAGE)
+        {
             recorder_on_lot(st->recorder, evt->lot.lot, NULL, evt->lot.name, evt->lot.data, evt->lot.size);
+        }
         if (st->aas_files_path)
             dump_aas_file(st, evt);
         strftime(time_str, sizeof(time_str), "%Y-%m-%dT%H:%M:%SZ", evt->lot.expiry_utc);
@@ -1083,16 +1097,11 @@ static void cleanup(state_t *st)
         ao_close(st->dev);
 }
 
-static state_t *global_st = NULL;
+static volatile sig_atomic_t g_signal_received = 0;
 
 static void sigint_handler(int sig)
 {
-    (void)sig;
-    if (global_st)
-    {
-        global_st->interrupted = 1;
-        done_signal(global_st);
-    }
+    g_signal_received = sig;
 }
 
 int main(int argc, char *argv[])
@@ -1181,19 +1190,32 @@ int main(int argc, char *argv[])
     nrsc5_set_mode(radio, st->mode);
     if (st->gain >= 0.0f)
         nrsc5_set_gain(radio, st->gain);
-    nrsc5_set_callback(radio, callback, st);
-    nrsc5_start(radio);
 
-    global_st = st;
-    signal(SIGINT, sigint_handler);
-    signal(SIGTERM, sigint_handler);
-
+    /* Initialize recorder and signal handlers BEFORE starting worker_thread */
     if (st->record_songs_path)
     {
         if (st->record_initial)
             setenv("NRSC5_RECORD_INITIAL", "1", 1);
         st->recorder = recorder_create(st->record_songs_path, st->split_delay, st->program, st->preroll_sec, st->postroll_sec);
     }
+
+#ifdef __MINGW32__
+    signal(SIGINT, sigint_handler);
+    signal(SIGTERM, sigint_handler);
+#else
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = sigint_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0; /* Do not set SA_RESTART so blocking reads unblock promptly */
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+    }
+#endif
+
+    nrsc5_set_callback(radio, callback, st);
+    nrsc5_start(radio);
 
     pthread_create(&audio_thread, NULL, audio_main, st);
     pthread_create(&input_thread, NULL, input_main, st);
@@ -1204,6 +1226,13 @@ int main(int argc, char *argv[])
 
         while (!is_done(st))
         {
+            if (g_signal_received)
+            {
+                st->interrupted = 1;
+                done_signal(st);
+                break;
+            }
+
             size_t samples_read = 0;
             
             if (st->iq_input_format == IQ_FORMAT_CU8) {
@@ -1216,6 +1245,8 @@ int main(int argc, char *argv[])
 
             if (samples_read == 0)
             {
+                if (g_signal_received)
+                    st->interrupted = 1;
                 done_signal(st);
                 break;
             }
@@ -1227,6 +1258,19 @@ int main(int argc, char *argv[])
             } else if (st->iq_input_format == IQ_FORMAT_CF32) {
                 nrsc5_pipe_samples_cf32(radio, (float *)buffer, samples_read * 2);
             }
+        }
+    }
+    else
+    {
+        while (!is_done(st))
+        {
+            if (g_signal_received)
+            {
+                st->interrupted = 1;
+                done_signal(st);
+                break;
+            }
+            usleep(50000);
         }
     }
 

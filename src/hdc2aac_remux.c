@@ -243,7 +243,7 @@ static int parse_section_data(bitreader_t *br, ics_t *ics)
                 len_incr = (int)br_bits(br, sect_bits);
             }
             len += len_incr;
-            if (len > sect_lim || k + len > ics->max_sfb)
+            if (len == 0 || len > sect_lim || k + len > ics->max_sfb)
                 return -1;
             {
                 int sfb;
@@ -651,6 +651,30 @@ static int emit_sbr_fil(bitwriter_t *bw, const bitreader_t *src,
 
     ext_bits = 4 + out_sbr_bits;
     cnt = (ext_bits + 7) / 8;
+    if (cnt > MAX_FIL_BYTES) {
+        /* HDC frames have no explicit FIL length; sbr_nbits sweeps trailing
+         * packet-end zero padding, which can exceed MAX_FIL_BYTES (269) on
+         * quiet high-bitrate HD1 frames. Trim trailing zero bits while keeping
+         * a 16-bit zero safety margin so valid trailing SBR syntax stays intact. */
+        size_t min_bits = stereo ? 1 : ((skip_pos - sbr_from) + 2);
+        size_t last_one = 0;
+        for (size_t i = sbr_nbits; i > min_bits; i--) {
+            size_t bit_pos = sbr_from + i - 1;
+            if ((src->buf[bit_pos >> 3] >> (7 - (bit_pos & 7))) & 1) {
+                last_one = i;
+                break;
+            }
+        }
+        size_t trimmed = last_one + 16;
+        if (trimmed < min_bits)
+            trimmed = min_bits;
+        if (trimmed < sbr_nbits) {
+            sbr_nbits = trimmed;
+            out_sbr_bits = stereo ? sbr_nbits : (sbr_nbits - 1);
+            ext_bits = 4 + out_sbr_bits;
+            cnt = (ext_bits + 7) / 8;
+        }
+    }
     if (cnt == 0 || cnt > MAX_FIL_BYTES)
         return 0;
 

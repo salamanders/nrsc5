@@ -88,7 +88,9 @@ DEFAULT_CONFIG = {
         ],
         "id3_spam_patterns": [
             "http://", "https://", ".com", ".org", ".fm", "1-800", "1-888",
-            "call ", "text ", "listen live", "download the", "app", "commercial",
+            "call 1-", "call now", "call us", "text us", "text to ",
+            "listen live", "download the app", "get the app", "iheartradio",
+            "commercial",
         ],
     },
     "passes": {
@@ -99,7 +101,7 @@ DEFAULT_CONFIG = {
         "usb_retry_backoff_sec": 15.0,
         "pass1_sync_timeout_sec": 7.0,
         "pass1_dwell_sec": 15.0,
-        "pass1_subprogram_dwell_sec": 10.0,
+        "pass1_subprogram_dwell_sec": 12.0,
         "pass2_delay_min": 10.0,
         "pass2_rounds": 1,
         "pass2_dwell_sec": 16.0,
@@ -110,25 +112,26 @@ DEFAULT_CONFIG = {
     },
 }
 
-# Compiled regexes matching nrsc5 src/main.c stderr logs
-RE_MER = re.compile(r"MER:\s*(-?\d+(?:\.\d+)?)\s*dB\s*\(lower\),\s*(-?\d+(?:\.\d+)?)\s*dB\s*\(upper\)")
-RE_BER = re.compile(r"BER:\s*(\d+(?:\.\d+)?)")
-RE_STATION_NAME = re.compile(r"Station name:\s*(.+?)\s*$")
-RE_SLOGAN = re.compile(r"Slogan:\s*(.+?)\s*$")
-RE_STATION_ID = re.compile(r"Country:\s*(\S+),\s*FCC facility ID:\s*(\d+)")
+# Compiled regexes matching nrsc5 src/main.c stderr logs (anchored to optional HH:MM:SS prefix)
+_TS = r"^(?:\d{2}:\d{2}:\d{2}\s+)?"
+RE_MER = re.compile(_TS + r"MER:\s*(-?\d+(?:\.\d+)?)\s*dB\s*\(lower\),\s*(-?\d+(?:\.\d+)?)\s*dB\s*\(upper\)")
+RE_BER = re.compile(_TS + r"BER:\s*(\d+(?:\.\d+)?)")
+RE_STATION_NAME = re.compile(_TS + r"Station name:\s*(.+?)\s*$")
+RE_SLOGAN = re.compile(_TS + r"Slogan:\s*(.+?)\s*$")
+RE_STATION_ID = re.compile(_TS + r"Country:\s*(\S+),\s*FCC facility ID:\s*(\d+)")
 RE_AUDIO_SERVICE = re.compile(
-    r"Audio service\s+(\d+):\s+(\w+),\s+type:\s+([^,]+),\s+codec:\s+(\d+),\s+blend:\s+(\d+),\s+gain:\s+(-?\d+)\s*dB"
+    _TS + r"Audio service\s+(\d+):\s+(\w+),\s+type:\s+([^,]+),\s+codec:\s+(\d+),\s+blend:\s+(\d+),\s+gain:\s+(-?\d+)\s*dB"
 )
 RE_AUDIO_PROGRAM = re.compile(
-    r"Audio program\s+(\d+):\s+(\w+),\s+type:\s+([^,]+),\s+sound experience\s+(\d+)"
+    _TS + r"Audio program\s+(\d+):\s+(\w+),\s+type:\s+([^,]+),\s+sound experience\s+(\d+)"
 )
-RE_BITRATE = re.compile(r"Audio bit rate:\s*(\d+(?:\.\d+)?)\s*kbps")
-RE_CRC_MISMATCH = re.compile(r"Audio packet CRC mismatches:\s*(\d+)")
-RE_TITLE = re.compile(r"(?:^\d{2}:\d{2}:\d{2}\s+)?Title:\s*(.*)$")
-RE_ARTIST = re.compile(r"(?:^\d{2}:\d{2}:\d{2}\s+)?Artist:\s*(.*)$")
-RE_ALBUM = re.compile(r"(?:^\d{2}:\d{2}:\d{2}\s+)?Album:\s*(.*)$")
-RE_GENRE = re.compile(r"(?:^\d{2}:\d{2}:\d{2}\s+)?Genre:\s*(.*)$")
-RE_COMMERCIAL = re.compile(r"(?:^\d{2}:\d{2}:\d{2}\s+)?Commercial:\s*(.*)$")
+RE_BITRATE = re.compile(_TS + r"Audio bit rate:\s*(\d+(?:\.\d+)?)\s*kbps")
+RE_CRC_MISMATCH = re.compile(_TS + r"Audio packet CRC mismatches:\s*(\d+)")
+RE_TITLE = re.compile(_TS + r"Title:\s*(.*)$")
+RE_ARTIST = re.compile(_TS + r"Artist:\s*(.*)$")
+RE_ALBUM = re.compile(_TS + r"Album:\s*(.*)$")
+RE_GENRE = re.compile(_TS + r"Genre:\s*(.*)$")
+RE_COMMERCIAL = re.compile(_TS + r"Commercial:\s*(.*)$")
 RE_HDC2AAC_SUMMARY = re.compile(
     r"(\d+)\s+frames converted,\s+(\d+)\s+corrupt/skipped,\s+(\d+)\s+SBR preserved,\s+(\d+)\s+SBR dropped"
 )
@@ -137,9 +140,15 @@ RE_SILENCE_END = re.compile(r"silence_end:\s*(-?\d+(?:\.\d+)?)")
 
 USB_ERROR_NEEDLES = (
     "failed to open",
+    "open device failed",
+    "set frequency failed",
+    "nrsc5_open error",
+    "rtlsdr_reset_buffer failed",
+    "lost device",
     "no supported devices",
     "usb_claim_interface",
     "could not open",
+    "unable to open",
     "rtlsdr_open",
     "device or resource busy",
 )
@@ -226,11 +235,14 @@ def atomic_write_text(path, text):
     os.replace(tmp_path, path)
 
 
-def terminate_process_group(proc, sig=signal.SIGTERM, wait_sec=3.0):
+def terminate_process_group(proc, sig=signal.SIGTERM, wait_sec=3.0, signal_group=True):
     if proc.poll() is not None:
         return
     try:
-        os.killpg(os.getpgid(proc.pid), sig)
+        if signal_group:
+            os.killpg(os.getpgid(proc.pid), sig)
+        else:
+            proc.send_signal(sig)
     except OSError:
         try:
             proc.terminate()
@@ -413,6 +425,7 @@ def run_nrsc5_probe(
     dwell_sec,
     dump_hdc=True,
     early_stop_ready=False,
+    wait_for_subprograms=False,
     record_dir=None,
     min_song_sec=None,
     device_index=None,
@@ -440,6 +453,7 @@ def run_nrsc5_probe(
             dwell_sec=dwell_sec,
             dump_hdc=dump_hdc,
             early_stop_ready=early_stop_ready,
+            wait_for_subprograms=wait_for_subprograms,
             record_dir=record_dir,
             min_song_sec=min_song_sec,
             device_index=device_index,
@@ -478,6 +492,7 @@ def _run_nrsc5_once(
     dwell_sec,
     dump_hdc,
     early_stop_ready,
+    wait_for_subprograms,
     record_dir,
     min_song_sec,
     device_index,
@@ -491,10 +506,13 @@ def _run_nrsc5_once(
         os.makedirs(record_dir, exist_ok=True)
         extra_args.extend([
             "--record-songs", record_dir,
-            "--record-initial",
             "--preroll", "15",
             "--postroll", "15",
         ])
+        # On offline short IQ test clips, record the initial track so Pass 3 can be exercised.
+        # On live radio, skip mid-song initial tracks so intro/DJ metrics reflect real song starts.
+        if iq_file:
+            extra_args.append("--record-initial")
     else:
         # Discard PCM audio via libao raw driver so headless Pis never fail or play speaker audio
         extra_args.extend(["-o", "/dev/null", "-t", "raw"])
@@ -540,6 +558,7 @@ def _run_nrsc5_once(
 
     current_id3 = {"title": "", "artist": "", "album": "", "genre": ""}
     last_recorded_id3 = None
+    last_nonempty_line = ""
 
     def flush_id3_snapshot():
         nonlocal last_recorded_id3
@@ -561,18 +580,128 @@ def _run_nrsc5_once(
     proc = None
     sel = selectors.DefaultSelector()
 
+    def process_line(raw_line):
+        nonlocal t_first_sync, last_nonempty_line, current_id3
+        line = raw_line.strip()
+        if not line:
+            return False
+        last_nonempty_line = line
+        low = line.lower()
+        if any(needle in low for needle in USB_ERROR_NEEDLES):
+            res["usb_error"] = True
+            res["usb_error_msg"] = line
+            return True
+
+        if "Synchronized" in line:
+            res["synced"] = True
+            res["sync_count"] += 1
+            if t_first_sync is None:
+                t_first_sync = time.monotonic()
+            return False
+        if "Lost synchronization" in line:
+            res["sync_losses"] += 1
+            return False
+
+        m = RE_MER.search(line)
+        if m:
+            res["mer_lower_samples"].append(float(m.group(1)))
+            res["mer_upper_samples"].append(float(m.group(2)))
+            return False
+
+        m = RE_BER.search(line)
+        if m:
+            res["ber_samples"].append(float(m.group(1)))
+            return False
+
+        m = RE_STATION_NAME.search(line)
+        if m:
+            res["station_name"] = m.group(1).strip()
+            return False
+
+        m = RE_SLOGAN.search(line)
+        if m:
+            res["slogan"] = m.group(1).strip()
+            return False
+
+        m = RE_STATION_ID.search(line)
+        if m:
+            res["country"] = m.group(1).strip()
+            res["fcc_facility_id"] = int(m.group(2))
+            return False
+
+        m = RE_AUDIO_SERVICE.search(line)
+        if m:
+            pnum = int(m.group(1))
+            svc = res["services"].setdefault(str(pnum), {"program": pnum})
+            svc["access"] = m.group(2)
+            svc["nrsc5_type"] = m.group(3).strip()
+            svc["codec"] = int(m.group(4))
+            svc["gain_db"] = int(m.group(6))
+            return False
+
+        m = RE_AUDIO_PROGRAM.search(line)
+        if m:
+            pnum = int(m.group(1))
+            svc = res["services"].setdefault(str(pnum), {"program": pnum})
+            svc["access"] = m.group(2)
+            if not svc.get("nrsc5_type") or svc["nrsc5_type"] == "None":
+                svc["nrsc5_type"] = m.group(3).strip()
+            return False
+
+        m = RE_BITRATE.search(line)
+        if m:
+            res["bitrate_samples"].append(float(m.group(1)))
+            return False
+
+        m = RE_CRC_MISMATCH.search(line)
+        if m:
+            res["crc_mismatches"] += int(m.group(1))
+            return False
+
+        m = RE_COMMERCIAL.search(line)
+        if m:
+            res["commercial_events"] += 1
+            return False
+
+        m = RE_TITLE.search(line)
+        if m:
+            new_title = m.group(1).strip()
+            if current_id3["title"] or current_id3["artist"]:
+                flush_id3_snapshot()
+            current_id3 = {"title": new_title, "artist": "", "album": "", "genre": ""}
+            return False
+
+        m = RE_ARTIST.search(line)
+        if m:
+            current_id3["artist"] = m.group(1).strip()
+            return False
+
+        m = RE_ALBUM.search(line)
+        if m:
+            current_id3["album"] = m.group(1).strip()
+            return False
+
+        m = RE_GENRE.search(line)
+        if m:
+            current_id3["genre"] = m.group(1).strip()
+            return False
+
+        return False
+
     try:
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            bufsize=1,
             start_new_session=True,
             env=env,
         )
-        sel.register(proc.stderr, selectors.EVENT_READ)
+        stderr_fd = proc.stderr.fileno()
+        os.set_blocking(stderr_fd, False)
+        sel.register(stderr_fd, selectors.EVENT_READ)
+
+        raw_buf = bytearray()
+        eof = False
 
         while True:
             now = time.monotonic()
@@ -587,9 +716,10 @@ def _run_nrsc5_once(
                     break
                 if early_stop_ready and res["synced"] and t_first_sync is not None:
                     lock_age = now - t_first_sync
+                    min_lock_age = 6.0 if (not wait_for_subprograms or len(res["services"]) > 1) else 9.0
                     hdc_sz = os.path.getsize(tmp_hdc_path) if (tmp_hdc_path and os.path.isfile(tmp_hdc_path)) else 0
                     if (
-                        lock_age >= 6.0
+                        lock_age >= min_lock_age
                         and res["station_name"]
                         and res["mer_lower_samples"]
                         and res["bitrate_samples"]
@@ -607,123 +737,53 @@ def _run_nrsc5_once(
                     break
                 continue
 
-            line = proc.stderr.readline()
-            if not line:
-                if proc.poll() is not None:
+            stop_usb = False
+            while True:
+                try:
+                    chunk = os.read(stderr_fd, 4096)
+                except BlockingIOError:
                     break
-                continue
+                except OSError:
+                    eof = True
+                    break
+                if not chunk:
+                    eof = True
+                    break
+                raw_buf.extend(chunk)
+                while True:
+                    nl = raw_buf.find(b"\n")
+                    if nl < 0:
+                        break
+                    line_bytes = bytes(raw_buf[:nl])
+                    del raw_buf[:nl + 1]
+                    if process_line(line_bytes.decode("utf-8", errors="replace")):
+                        stop_usb = True
+                        break
+                if stop_usb:
+                    break
 
-            line = line.strip()
-            low = line.lower()
-            if any(needle in low for needle in USB_ERROR_NEEDLES):
-                res["usb_error"] = True
-                res["usb_error_msg"] = line
+            if stop_usb:
+                break
+            if eof:
+                if raw_buf:
+                    process_line(raw_buf.decode("utf-8", errors="replace"))
+                    raw_buf.clear()
                 break
 
-            if "Synchronized" in line:
-                res["synced"] = True
-                res["sync_count"] += 1
-                if t_first_sync is None:
-                    t_first_sync = time.monotonic()
-                continue
-            if "Lost synchronization" in line:
-                res["sync_losses"] += 1
-                continue
-
-            m = RE_MER.search(line)
-            if m:
-                res["mer_lower_samples"].append(float(m.group(1)))
-                res["mer_upper_samples"].append(float(m.group(2)))
-                continue
-
-            m = RE_BER.search(line)
-            if m:
-                res["ber_samples"].append(float(m.group(1)))
-                continue
-
-            m = RE_STATION_NAME.search(line)
-            if m:
-                res["station_name"] = m.group(1).strip()
-                continue
-
-            m = RE_SLOGAN.search(line)
-            if m:
-                res["slogan"] = m.group(1).strip()
-                continue
-
-            m = RE_STATION_ID.search(line)
-            if m:
-                res["country"] = m.group(1).strip()
-                res["fcc_facility_id"] = int(m.group(2))
-                continue
-
-            m = RE_AUDIO_SERVICE.search(line)
-            if m:
-                pnum = int(m.group(1))
-                svc = res["services"].setdefault(str(pnum), {"program": pnum})
-                svc["access"] = m.group(2)
-                svc["nrsc5_type"] = m.group(3).strip()
-                svc["codec"] = int(m.group(4))
-                svc["gain_db"] = int(m.group(6))
-                continue
-
-            m = RE_AUDIO_PROGRAM.search(line)
-            if m:
-                pnum = int(m.group(1))
-                svc = res["services"].setdefault(str(pnum), {"program": pnum})
-                svc["access"] = m.group(2)
-                if not svc.get("nrsc5_type") or svc["nrsc5_type"] == "None":
-                    svc["nrsc5_type"] = m.group(3).strip()
-                continue
-
-            m = RE_BITRATE.search(line)
-            if m:
-                res["bitrate_samples"].append(float(m.group(1)))
-                continue
-
-            m = RE_CRC_MISMATCH.search(line)
-            if m:
-                res["crc_mismatches"] += int(m.group(1))
-                continue
-
-            m = RE_COMMERCIAL.search(line)
-            if m:
-                res["commercial_events"] += 1
-                continue
-
-            m = RE_TITLE.search(line)
-            if m:
-                new_title = m.group(1).strip()
-                if current_id3["title"] and new_title != current_id3["title"]:
-                    flush_id3_snapshot()
-                    current_id3 = {"title": new_title, "artist": "", "album": "", "genre": ""}
-                else:
-                    current_id3["title"] = new_title
-                continue
-
-            m = RE_ARTIST.search(line)
-            if m:
-                current_id3["artist"] = m.group(1).strip()
-                flush_id3_snapshot()
-                continue
-
-            m = RE_ALBUM.search(line)
-            if m:
-                current_id3["album"] = m.group(1).strip()
-                continue
-
-            m = RE_GENRE.search(line)
-            if m:
-                current_id3["genre"] = m.group(1).strip()
-                if res["id3_snapshots"]:
-                    res["id3_snapshots"][-1]["genre"] = current_id3["genre"]
-                continue
+        if not iq_file and not STOP_REQUESTED and not res["usb_error"] and not res["synced"]:
+            rc = proc.poll()
+            if rc is not None and rc != 0:
+                res["usb_error"] = True
+                res["usb_error_msg"] = last_nonempty_line or f"nrsc5 exited early with status {rc}"
     finally:
         sel.close()
         if proc is not None:
-            # Use SIGINT when recording so recorder_destroy runs clean synchronous finalization
-            stop_sig = signal.SIGINT if record_dir else signal.SIGTERM
-            terminate_process_group(proc, sig=stop_sig, wait_sec=10.0 if record_dir else 3.0)
+            if record_dir:
+                # Signal nrsc5 directly (not killpg) so recorder_destroy finishes post-roll
+                # and joins background ffmpeg remux workers cleanly before SIGKILL fallback.
+                terminate_process_group(proc, sig=signal.SIGTERM, wait_sec=15.0, signal_group=False)
+            else:
+                terminate_process_group(proc, sig=signal.SIGTERM, wait_sec=3.0, signal_group=True)
             if proc.stderr:
                 try:
                     proc.stderr.close()
@@ -764,6 +824,13 @@ def is_spam_id3(title, artist, station_name, spam_patterns):
     return False
 
 
+def _keyword_in_text(kw, text):
+    kw = (kw or "").strip().lower()
+    if not kw or not text:
+        return False
+    return re.search(r"(?<!\w)" + re.escape(kw) + r"(?!\w)", text) is not None
+
+
 def classify_station(entry, cfg):
     """
     Classifies a discovered station entry into:
@@ -780,14 +847,19 @@ def classify_station(entry, cfg):
 
     nrsc5_type = (entry.get("nrsc5_type") or "None").strip()
     nrsc5_type_low = nrsc5_type.lower()
+    is_subprogram = int(entry.get("program", 0)) > 0
 
-    # Build searchable text from slogan + ID3 genres + station name
+    # Build searchable text. SIS station_name & slogan belong to the HD1 carrier,
+    # so for HD2+ subprograms do not apply carrier slogans to genre exclusions.
     genres_seen = [obs.get("genre", "") for obs in entry.get("id3_history", []) if obs.get("genre")]
-    text_blob = " ".join([
-        entry.get("station_name", ""),
-        entry.get("slogan", ""),
-        " ".join(genres_seen),
-    ]).lower()
+    if is_subprogram:
+        text_blob = " ".join(genres_seen).lower()
+    else:
+        text_blob = " ".join([
+            entry.get("station_name", ""),
+            entry.get("slogan", ""),
+            " ".join(genres_seen),
+        ]).lower()
 
     reasons = []
     genre_status = "neutral"
@@ -799,18 +871,18 @@ def classify_station(entry, cfg):
         genre_status = "preferred"
         reasons.append(f"preferred nrsc5_type={nrsc5_type}")
 
-    if genre_status != "excluded":
+    if genre_status == "neutral":
         for kw in excl_kw:
-            if kw in text_blob:
+            if _keyword_in_text(kw, text_blob):
                 genre_status = "excluded"
-                reasons.append(f"excluded keyword '{kw}'")
+                reasons.append(f"excluded keyword '{kw.strip()}'")
                 break
 
     if genre_status == "neutral":
         for kw in pref_kw:
-            if kw in text_blob:
+            if _keyword_in_text(kw, text_blob):
                 genre_status = "preferred"
-                reasons.append(f"preferred keyword '{kw}'")
+                reasons.append(f"preferred keyword '{kw.strip()}'")
                 break
 
     # RF & codec floor checks
@@ -821,7 +893,11 @@ def classify_station(entry, cfg):
     attempts = entry.get("probe_attempts", 0)
     lock_rate = entry.get("lock_rate_pct", 100.0)
     min_lock_rate = flt.get("min_lock_rate_pct", 50.0)
+    access = (entry.get("access") or "public").lower()
 
+    if access == "restricted":
+        quality_ok = False
+        reasons.append("restricted/encrypted audio service")
     if mer is None or mer < flt["min_mer_db"]:
         quality_ok = False
         reasons.append(f"MER {mer} < {flt['min_mer_db']} dB")
@@ -1112,7 +1188,7 @@ def compute_final_score(entry):
     if dj_clean is not None:
         dj_part = (dj_clean / 100.0) * 18.0 + (gap_pct / 100.0) * 7.0
     else:
-        dj_part = (gap_pct / 100.0) * 15.0
+        dj_part = (gap_pct / 100.0) * 25.0
 
     # Penalize severe sync losses or CRC errors during extended listening
     penalties = min(15.0, p3.get("sync_losses", 0) * 3.0 + p3.get("crc_mismatches", 0) * 0.25)
@@ -1137,6 +1213,7 @@ def update_station_from_probe(state, probe, cfg):
         "slogan": "",
         "country": "",
         "fcc_facility_id": None,
+        "access": "public",
         "nrsc5_type": "None",
         "audio_profile": "",
         "sample_rate": 0,
@@ -1181,17 +1258,20 @@ def update_station_from_probe(state, probe, cfg):
         entry["fcc_facility_id"] = probe["fcc_facility_id"]
 
     svc = probe["services"].get(str(probe["program"]))
-    if svc and svc.get("nrsc5_type"):
-        if entry["nrsc5_type"] in ("", "None", "Unknown") or svc["nrsc5_type"] != "None":
-            entry["nrsc5_type"] = svc["nrsc5_type"]
+    if svc:
+        if svc.get("access"):
+            entry["access"] = svc["access"]
+        if svc.get("nrsc5_type"):
+            if entry["nrsc5_type"] in ("", "None", "Unknown") or svc["nrsc5_type"] != "None":
+                entry["nrsc5_type"] = svc["nrsc5_type"]
 
     hdc = probe.get("hdc_info") or {}
     if hdc.get("audio_profile"):
         entry["audio_profile"] = hdc["audio_profile"]
     if hdc.get("sample_rate"):
-        entry["sample_rate"] = hdc["sample_rate"]
+        entry["sample_rate"] = max(entry.get("sample_rate", 0), hdc["sample_rate"])
     if hdc.get("channels"):
-        entry["channels"] = hdc["channels"]
+        entry["channels"] = max(entry.get("channels", 0), hdc["channels"])
     if hdc.get("frames_converted", 0) > 0:
         entry["sbr_preserved_pct"] = round(
             100.0 * hdc.get("sbr_preserved", 0) / hdc["frames_converted"], 1
@@ -1293,13 +1373,16 @@ def aggregate_pass3_sessions(entry):
 
     clean_intro_gaps = sum(1 for x in all_songs if x.get("has_clean_intro_gap"))
     clean_outro_gaps = sum(1 for x in all_songs if x.get("has_clean_outro_gap"))
+    voice_songs = [
+        x for x in all_songs
+        if x.get("intro_ms_delta_db") is not None or x.get("outro_ms_delta_db") is not None
+    ]
     dj_clean_songs = sum(
-        1 for x in all_songs
+        1 for x in voice_songs
         if not x.get("dj_intro_suspected") and not x.get("dj_outro_suspected")
     )
     intro_deltas = [x["intro_ms_delta_db"] for x in all_songs if x.get("intro_ms_delta_db") is not None]
     outro_deltas = [x["outro_ms_delta_db"] for x in all_songs if x.get("outro_ms_delta_db") is not None]
-    has_voice_metrics = any(x.get("intro_ms_delta_db") is not None for x in all_songs)
 
     agg = {
         "completed": bool(sessions[-1].get("completed")),
@@ -1315,7 +1398,7 @@ def aggregate_pass3_sessions(entry):
         "music_duty_cycle": round(min(1.0, total_music / effective_sec), 3),
         "clean_intro_gap_pct": round(100.0 * clean_intro_gaps / n_songs, 1) if n_songs else 0.0,
         "clean_outro_gap_pct": round(100.0 * clean_outro_gaps / n_songs, 1) if n_songs else 0.0,
-        "dj_clean_pct": round(100.0 * dj_clean_songs / n_songs, 1) if (n_songs and (has_voice_metrics or HAS_NUMPY)) else None,
+        "dj_clean_pct": round(100.0 * dj_clean_songs / len(voice_songs), 1) if voice_songs else None,
         "avg_intro_ms_delta_db": round(statistics.mean(intro_deltas), 2) if intro_deltas else None,
         "avg_outro_ms_delta_db": round(statistics.mean(outro_deltas), 2) if outro_deltas else None,
     }
@@ -1365,6 +1448,7 @@ def run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_n
             dwell_sec=passes["pass1_dwell_sec"],
             dump_hdc=True,
             early_stop_ready=True,
+            wait_for_subprograms=(max_prog > 0),
             device_index=args.device_index,
             gain=args.gain,
             ppm=args.ppm,
@@ -1375,8 +1459,16 @@ def run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_n
             logger=logger,
         )
 
+        if probe0["usb_error"]:
+            logger.log(
+                f"  -> [USB ERROR] Skipping {freq:.1f} MHz without recording miss "
+                f"({probe0['usb_error_msg']})"
+            )
+            continue
+
         fp = freq_probes.setdefault(freq_key, {"attempts": 0, "locks": 0, "last_seen_utc": None})
         fp["attempts"] += 1
+        sub_usb_error = False
 
         if probe0["synced"]:
             fp["locks"] += 1
@@ -1417,7 +1509,13 @@ def run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_n
                     usb_retry_backoff_sec=passes["usb_retry_backoff_sec"],
                     logger=logger,
                 )
-                if sub_probe["synced"]:
+                if sub_probe["usb_error"]:
+                    sub_usb_error = True
+                    logger.log(
+                        f"    -> [USB ERROR] Skipping {freq:.1f} HD{pnum + 1} without recording miss "
+                        f"({sub_probe['usb_error_msg']})"
+                    )
+                elif sub_probe["synced"]:
                     # Carry forward station name/slogan if subprogram short dwell missed SIS
                     if not sub_probe["station_name"]:
                         sub_probe["station_name"] = probe0["station_name"]
@@ -1445,7 +1543,7 @@ def run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_n
                     )
             logger.log(f"  -> No HD lock on {freq:.1f} MHz ({probe0['elapsed_sec']:.1f}s)")
 
-        if not STOP_REQUESTED:
+        if not STOP_REQUESTED and not sub_usb_error:
             scanned.add(freq_key)
             state["pass1_scanned_freqs"] = sorted(scanned, key=float)
             state["last_updated"] = utc_now_iso()
@@ -1515,7 +1613,12 @@ def run_pass2(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_n
                 usb_retry_backoff_sec=passes["usb_retry_backoff_sec"],
                 logger=logger,
             )
-            if probe["synced"]:
+            if probe["usb_error"]:
+                logger.log(
+                    f"  -> [USB ERROR] Skipping Pass 2 result for {entry['key']} without recording miss "
+                    f"({probe['usb_error_msg']})"
+                )
+            elif probe["synced"]:
                 updated = update_station_from_probe(state, probe, cfg)
                 latest = updated["id3_history"][-1] if updated["id3_history"] else {}
                 logger.log(
@@ -1574,7 +1677,8 @@ def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_n
             continue
 
         rec_dir = os.path.join(args.output_dir, "pass3_audio", f"c{cycle_num}_{entry['key']}")
-        if os.path.isdir(rec_dir) and not keep_audio:
+        # Clear any stale partial audio from an aborted prior attempt of this cycle/station
+        if os.path.isdir(rec_dir):
             shutil.rmtree(rec_dir, ignore_errors=True)
         os.makedirs(rec_dir, exist_ok=True)
 
@@ -1607,6 +1711,23 @@ def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_n
             logger=logger,
         )
 
+        if probe["usb_error"]:
+            logger.log(
+                f"  -> [USB ERROR] Aborting Pass 3 dwell for {entry['key']} without recording miss "
+                f"({probe['usb_error_msg']})"
+            )
+            if not keep_audio:
+                shutil.rmtree(rec_dir, ignore_errors=True)
+            continue
+
+        if STOP_REQUESTED:
+            logger.log(
+                f"  -> Stop requested mid-dwell for {entry['key']}; discarding partial Pass 3 session for clean resume."
+            )
+            if not keep_audio:
+                shutil.rmtree(rec_dir, ignore_errors=True)
+            break
+
         if probe["synced"]:
             update_station_from_probe(state, probe, cfg)
         else:
@@ -1629,8 +1750,12 @@ def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_n
 
         clean_intro_gaps = sum(1 for s in song_reports if s["has_clean_intro_gap"])
         clean_outro_gaps = sum(1 for s in song_reports if s["has_clean_outro_gap"])
+        voice_songs = [
+            s for s in song_reports
+            if s["intro_ms_delta_db"] is not None or s["outro_ms_delta_db"] is not None
+        ]
         dj_clean_songs = sum(
-            1 for s in song_reports
+            1 for s in voice_songs
             if not s["dj_intro_suspected"] and not s["dj_outro_suspected"]
         )
         intro_deltas = [s["intro_ms_delta_db"] for s in song_reports if s["intro_ms_delta_db"] is not None]
@@ -1638,7 +1763,7 @@ def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_n
 
         session_report = {
             "cycle": cycle_num,
-            "completed": not STOP_REQUESTED,
+            "completed": True,
             "started_local": started_local,
             "finished_local": local_now_str(),
             "elapsed_sec": probe["elapsed_sec"],
@@ -1651,15 +1776,14 @@ def run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_cb, cycle_n
             "music_duty_cycle": round(min(1.0, total_music_sec / effective_sec), 3),
             "clean_intro_gap_pct": round(100.0 * clean_intro_gaps / n_songs, 1) if n_songs else 0.0,
             "clean_outro_gap_pct": round(100.0 * clean_outro_gaps / n_songs, 1) if n_songs else 0.0,
-            "dj_clean_pct": round(100.0 * dj_clean_songs / n_songs, 1) if (n_songs and HAS_NUMPY) else None,
+            "dj_clean_pct": round(100.0 * dj_clean_songs / len(voice_songs), 1) if voice_songs else None,
             "avg_intro_ms_delta_db": round(statistics.mean(intro_deltas), 2) if intro_deltas else None,
             "avg_outro_ms_delta_db": round(statistics.mean(outro_deltas), 2) if outro_deltas else None,
             "songs": song_reports,
         }
         entry.setdefault("pass3_sessions", []).append(session_report)
         entry["pass3_sessions"] = entry["pass3_sessions"][-20:]
-        if not STOP_REQUESTED:
-            entry["pass3_done_cycle"] = cycle_num
+        entry["pass3_done_cycle"] = cycle_num
 
         p3_agg = aggregate_pass3_sessions(entry)
         compute_final_score(entry)
@@ -1880,11 +2004,27 @@ def main():
         print("ERROR: nrsc5 binary not found. Build nrsc5 or pass --nrsc5-bin.", file=sys.stderr)
         sys.exit(1)
 
+    has_ffmpeg = bool(shutil.which("ffmpeg"))
+    has_ffprobe = bool(shutil.which("ffprobe"))
+    if args.which_pass in ("3", "all") and not has_ffmpeg:
+        print("ERROR: ffmpeg not found in PATH (required for Pass 3 recording & analysis).", file=sys.stderr)
+        sys.exit(1)
+
     os.makedirs(args.output_dir, exist_ok=True)
     data_path = os.path.join(args.output_dir, "discovery_data.json")
     report_path = os.path.join(args.output_dir, "discovery_report.md")
     conf_out_path = os.path.join(args.output_dir, "stations.discovered.conf")
     logger = Logger(os.path.join(args.output_dir, "discovery.log"))
+
+    if not has_ffprobe:
+        logger.log("[WARN] ffprobe not found in PATH; codec profile/sample-rate/channel checks will be limited.")
+
+    if args.which_pass in ("2", "3") and not os.path.isfile(data_path):
+        print(
+            f"ERROR: {data_path} not found. Run --pass 1 (or --pass all) first to discover stations.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     if os.path.isfile(data_path) and (args.resume or args.which_pass in ("2", "3")):
         with open(data_path, "r", encoding="utf-8") as f:
@@ -1892,9 +2032,16 @@ def main():
         state.setdefault("current_cycle", 1)
         state.setdefault("cycles_completed", 0)
         state.setdefault("freq_probes", {})
+        state["config_snapshot"] = cfg
+        # Re-apply current scanner.conf.json filters & scoring to all previously discovered stations
+        for entry in state.get("stations", {}).values():
+            classify_station(entry, cfg)
+            compute_prelim_score(entry, cfg)
+            compute_final_score(entry)
         logger.log(
             f"Loaded existing state from {data_path} "
-            f"({len(state.get('stations', {}))} stations, cycles_completed={state['cycles_completed']})"
+            f"({len(state.get('stations', {}))} stations reclassified against current config, "
+            f"cycles_completed={state['cycles_completed']})"
         )
     else:
         state = {
@@ -1930,10 +2077,27 @@ def main():
         cycle_delay_min = float(passes.get("cycle_delay_min", 15.0))
 
     logger.log(
-        f"Starting station discovery | cycles={'infinite (--loop)' if args.loop else target_cycles} | "
+        f"Starting station discovery | pass={args.which_pass} | "
+        f"cycles={'infinite (--loop)' if args.loop else target_cycles} | "
         f"cycle_delay={cycle_delay_min:.1f}m | nrsc5={nrsc5_bin} | "
         f"hdc2aac={hdc2aac_bin or 'missing'} | numpy={'yes' if HAS_NUMPY else 'no'} | output={args.output_dir}"
     )
+
+    if args.which_pass != "all":
+        cycle_num = max(1, state.get("current_cycle", 1))
+        logger.log(f"================ STEPPED PASS {args.which_pass} (CYCLE #{cycle_num}) ================")
+        if args.which_pass == "1":
+            run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all, cycle_num=cycle_num)
+        elif args.which_pass == "2":
+            run_pass2(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all, cycle_num=cycle_num)
+        elif args.which_pass == "3":
+            run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all, cycle_num=cycle_num)
+            if not STOP_REQUESTED:
+                state["cycles_completed"] = max(state.get("cycles_completed", 0), cycle_num)
+        state["last_updated"] = utc_now_iso()
+        save_all()
+        logger.log(f"Pass {args.which_pass} saved -> {report_path} & {conf_out_path}")
+        return
 
     cycles_run_this_exec = 0
     while not STOP_REQUESTED:
@@ -1961,11 +2125,10 @@ def main():
             f"{'' if args.loop else f' / {target_cycles}'} ================"
         )
 
-        if args.which_pass in ("1", "all"):
-            run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all, cycle_num=cycle_num)
-        if not STOP_REQUESTED and args.which_pass in ("2", "all"):
+        run_pass1(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all, cycle_num=cycle_num)
+        if not STOP_REQUESTED:
             run_pass2(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all, cycle_num=cycle_num)
-        if not STOP_REQUESTED and args.which_pass in ("3", "all"):
+        if not STOP_REQUESTED:
             run_pass3(state, cfg, args, nrsc5_bin, hdc2aac_bin, logger, save_all, cycle_num=cycle_num)
 
         if not STOP_REQUESTED:
